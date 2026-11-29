@@ -81,8 +81,8 @@ class TeacherLessonController extends Controller
     {
         $cols = $this->getLessonFileSelectColumns();
 
-       return [
-            'course:id,course_code,course_name,department_id,teacher_id,credit,year',
+        return [
+            'course:id,course_code,course_name,department_id,teacher_id,credit',
             'files' => function ($q) use ($cols) {
                 $q->select($cols);
             },
@@ -420,7 +420,7 @@ class TeacherLessonController extends Controller
      * Delete a lesson
      * DELETE /teacher/lessons/{id}
      */
-   public function destroy($id)
+    public function destroy($id)
     {
         try {
             $lesson = Lesson::with($this->lessonRelations())->findOrFail($id);
@@ -432,13 +432,9 @@ class TeacherLessonController extends Controller
                     !str_starts_with($file->file_path, 'http') &&
                     !str_starts_with($file->file_path, 'data:')
                 ) {
-                    try {
-                        $cleanPath = preg_replace('/^\/?storage\//', '', ltrim($file->file_path, '/'));
-                        Storage::disk('public')->delete($cleanPath);
-                    } catch (\Throwable $e) {
-                    }
+                    Storage::disk('public')->delete($file->file_path);
                 }
-                DB::table('lesson_files')->where('id', $file->id)->delete();
+                $file->delete();
             }
 
             foreach ($lesson->videos as $video) {
@@ -448,13 +444,9 @@ class TeacherLessonController extends Controller
                     !str_starts_with($video->video_url, '//') &&
                     !str_starts_with($video->video_url, 'data:')
                 ) {
-                    try {
-                        $cleanPath = preg_replace('/^\/?storage\//', '', ltrim($video->video_url, '/'));
-                        Storage::disk('public')->delete($cleanPath);
-                    } catch (\Throwable $e) {
-                    }
+                    Storage::disk('public')->delete($video->video_url);
                 }
-                DB::table('videos')->where('id', $video->id)->delete();
+                $video->delete();
             }
 
             $lessonTitle = $lesson->title;

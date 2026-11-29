@@ -1062,9 +1062,9 @@ export default function ManageLessons() {
       if (currentLessonId) {
         setLessons((prev) => {
           const exists = prev.some((l) => String(l.id) === String(currentLessonId));
-         const mergedLesson = {
+          const mergedLesson = {
             ...savedLesson,
-            course: { ...targetCourse, ...(savedLesson.course || {}) },
+            course: savedLesson.course || targetCourse,
             files: [...(savedLesson.files || []), ...optimisticFiles],
             videos: [...(savedLesson.videos || []), ...optimisticVideos],
           };
