@@ -477,7 +477,7 @@ const StudentAssignments = () => {
         : null);
 
     if (!rawPath || typeof rawPath !== 'string') return '#';
-    
+
    const trimmed = rawPath.trim();
     if (!trimmed) return '#';
 
@@ -1465,7 +1465,7 @@ const StudentAssignments = () => {
                         href={getStorageUrl(teacherAttachmentPath, assign.id, true)}
                         target="_blank"
                         rel="noopener noreferrer"
-                        download={assign.original_filename || true}
+                        
                         className="std-asg-badge-blue inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl bg-blue-50 text-blue-700 border border-blue-200 hover:bg-blue-100 font-extrabold transition-colors"
                       >
                         <DocumentTextIcon className="h-4 w-4 shrink-0" />
