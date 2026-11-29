@@ -81,8 +81,8 @@ class TeacherLessonController extends Controller
     {
         $cols = $this->getLessonFileSelectColumns();
 
-        return [
-            'course:id,course_code,course_name,department_id,teacher_id,credit',
+       return [
+            'course:id,course_code,course_name,department_id,teacher_id,credit,year',
             'files' => function ($q) use ($cols) {
                 $q->select($cols);
             },
