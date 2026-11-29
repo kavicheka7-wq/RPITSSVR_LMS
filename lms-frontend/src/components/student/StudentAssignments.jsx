@@ -477,28 +477,40 @@ const StudentAssignments = () => {
         : null);
 
     if (!rawPath || typeof rawPath !== 'string') return '#';
-    const trimmed = rawPath.trim();
+    
+   const trimmed = rawPath.trim();
     if (!trimmed) return '#';
-    if (
-      trimmed.startsWith('http://') ||
-      trimmed.startsWith('https://') ||
-      trimmed.startsWith('//') ||
-      trimmed.startsWith('data:') ||
-      trimmed.startsWith('blob:')
-    ) {
+
+    // បើជា blob: ឬ data: (ឯកសារជាប់នៅលើ Browser ផ្ទាល់) គឺឱ្យដើរធម្មតា
+    if (trimmed.startsWith('data:') || trimmed.startsWith('blob:')) {
       return trimmed;
     }
+
+    let cleanPath = trimmed;
+
+    // បើវាមានជាប់ Domain (http ឬ https) ត្រូវកាត់យកតែ path ឯកសារខាងក្រោយ
+    if (cleanPath.startsWith('http') || cleanPath.startsWith('//')) {
+      try {
+        const urlObj = new URL(cleanPath.startsWith('//') ? `https:${cleanPath}` : cleanPath);
+        cleanPath = urlObj.pathname;
+      } catch (e) {}
+    }
+
     const backendBase = (
       import.meta.env.VITE_API_URL ||
       api.defaults?.baseURL ||
       'http://localhost:8000/api'
     ).replace(/\/api\/?$/, '');
-    const cleanPath = trimmed.replace(/^\/?storage\//, '').replace(/^\/+/, '');
+    
+    // សម្អាតពាក្យ /storage/ ពីមុខចេញ ព្រោះ download-file API ត្រូវការតែ path ខាងក្នុង
+    cleanPath = cleanPath.replace(/^\/?storage\//, '').replace(/^\/+/, '');
+    
     const idParam = resolvedId
       ? isAssignmentAttachment
         ? `&assignment_id=${encodeURIComponent(resolvedId)}`
         : `&submission_id=${encodeURIComponent(resolvedId)}`
       : '';
+      
     return `${backendBase}/api/download-file?path=${encodeURIComponent(cleanPath)}${idParam}`;
   }, []);
 
