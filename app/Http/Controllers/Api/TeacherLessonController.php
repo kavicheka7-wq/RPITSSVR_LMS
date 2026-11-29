@@ -420,7 +420,7 @@ class TeacherLessonController extends Controller
      * Delete a lesson
      * DELETE /teacher/lessons/{id}
      */
-    public function destroy($id)
+   public function destroy($id)
     {
         try {
             $lesson = Lesson::with($this->lessonRelations())->findOrFail($id);
@@ -432,9 +432,13 @@ class TeacherLessonController extends Controller
                     !str_starts_with($file->file_path, 'http') &&
                     !str_starts_with($file->file_path, 'data:')
                 ) {
-                    Storage::disk('public')->delete($file->file_path);
+                    try {
+                        $cleanPath = preg_replace('/^\/?storage\//', '', ltrim($file->file_path, '/'));
+                        Storage::disk('public')->delete($cleanPath);
+                    } catch (\Throwable $e) {
+                    }
                 }
-                $file->delete();
+                DB::table('lesson_files')->where('id', $file->id)->delete();
             }
 
             foreach ($lesson->videos as $video) {
@@ -444,9 +448,13 @@ class TeacherLessonController extends Controller
                     !str_starts_with($video->video_url, '//') &&
                     !str_starts_with($video->video_url, 'data:')
                 ) {
-                    Storage::disk('public')->delete($video->video_url);
+                    try {
+                        $cleanPath = preg_replace('/^\/?storage\//', '', ltrim($video->video_url, '/'));
+                        Storage::disk('public')->delete($cleanPath);
+                    } catch (\Throwable $e) {
+                    }
                 }
-                $video->delete();
+                DB::table('videos')->where('id', $video->id)->delete();
             }
 
             $lessonTitle = $lesson->title;
