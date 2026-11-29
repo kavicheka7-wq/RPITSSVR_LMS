@@ -511,7 +511,7 @@ const StudentAssignments = () => {
         : `&submission_id=${encodeURIComponent(resolvedId)}`
       : '';
       
-    return `${backendBase}/api/download-file?path=${encodeURIComponent(cleanPath)}${idParam}`;
+    return `${backendBase}/storage/${cleanPath}`;
   }, []);
 
   const fetchStudentCourses = useCallback(async () => {
@@ -1527,7 +1527,7 @@ const StudentAssignments = () => {
                               href={getStorageUrl(submission, submission.id, false)}
                               target="_blank"
                               rel="noopener noreferrer"
-                              download
+                              
                               className="inline-flex items-center gap-1.5 text-xs font-extrabold text-indigo-600 dark:text-indigo-400 hover:underline cursor-pointer"
                             >
                               <ArrowDownTrayIcon className="h-4 w-4 stroke-[2.2]" />
