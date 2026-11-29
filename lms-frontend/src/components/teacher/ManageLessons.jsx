@@ -715,7 +715,7 @@ export default function ManageLessons() {
         return course.primaryYear === targetYear;
       });
 
-      return matched.length > 0 ? matched : enrichedCourses;
+      return matched;
     },
     [enrichedCourses]
   );
