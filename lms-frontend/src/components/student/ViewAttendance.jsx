@@ -812,18 +812,25 @@ const ViewAttendance = () => {
     [t, cachedCatalogCoursesById, getProfileImageUrl]
   );
 
-  const formatAttendanceDate = useCallback(
+const formatAttendanceDate = useCallback(
     (dateString) => {
       if (!dateString) return '—';
       const str = String(dateString).trim();
-      const match = str.match(/^(\d{4})-(\d{2})-(\d{2})/);
-      const d = match
-        ? new Date(
-            parseInt(match[1], 10),
-            parseInt(match[2], 10) - 1,
-            parseInt(match[3], 10)
-          )
-        : new Date(str);
+
+      let d;
+      // ✅ បើជាទម្រង់ UTC មាន 'Z' ឬ Timezone offset ឱ្យបំប្លែងមកម៉ោងក្នុងស្រុក (+07:00) ជាមុន
+      if (/([zZ]|[+-]\d{2}:?\d{2})$/.test(str)) {
+        d = new Date(str);
+      } else {
+        const match = str.match(/^(\d{4})-(\d{2})-(\d{2})/);
+        d = match
+          ? new Date(
+              parseInt(match[1], 10),
+              parseInt(match[2], 10) - 1,
+              parseInt(match[3], 10)
+            )
+          : new Date(str);
+      }
 
       if (isNaN(d.getTime())) return str.slice(0, 10);
 
