@@ -1042,7 +1042,7 @@ const StudentLessons = () => {
         cachedForUser.length > 0 &&
         Array.isArray(cachedDeptCrs) &&
         cachedDeptCrs.length > 0 &&
-        now - STUDENT_LESSONS_MEM_CACHE.lastSyncedAt < 10000
+        now - STUDENT_LESSONS_MEM_CACHE.lastSyncedAt < 2000
       ) {
         return;
       }
@@ -1164,22 +1164,41 @@ const StudentLessons = () => {
           return;
         }
 
+       // ✅ ផ្ទៀងផ្ទាត់ថាមានមេរៀន ឯកសារ ឬវីដេអូថ្មីផ្លាស់ប្ដូរមែនឬអត់ មុននឹង Update អេក្រង់
+        const buildSignature = (list) =>
+          (Array.isArray(list) ? list : [])
+            .map(
+              (l) =>
+                `${l.id}:${l.title}:${l.files?.length || 0}:${l.videos?.length || 0}`
+            )
+            .join('|');
+
+        const oldSig = buildSignature(STUDENT_LESSONS_MEM_CACHE.lessons);
+        const newSig = buildSignature(validLessons);
+        const coursesChanged =
+          validDeptCourses.length > 0 &&
+          validDeptCourses.length !==
+            (STUDENT_LESSONS_MEM_CACHE.deptCourses?.length || 0);
+
         STUDENT_LESSONS_MEM_CACHE.uid = currentStudentId;
-        STUDENT_LESSONS_MEM_CACHE.lessons = validLessons;
         if (validLessons.length > 0 || validDeptCourses.length > 0) {
           STUDENT_LESSONS_MEM_CACHE.lastSyncedAt = Date.now();
         }
-        if (validDeptCourses.length > 0) {
-          STUDENT_LESSONS_MEM_CACHE.deptCourses = validDeptCourses;
-          setDeptCourses(validDeptCourses);
-        }
-        setLessons(validLessons);
 
-        persistStudentLessonsFast(
-          currentStudentId,
-          validLessons,
-          validDeptCourses
-        );
+        if (oldSig !== newSig || coursesChanged) {
+          STUDENT_LESSONS_MEM_CACHE.lessons = validLessons;
+          if (validDeptCourses.length > 0) {
+            STUDENT_LESSONS_MEM_CACHE.deptCourses = validDeptCourses;
+            setDeptCourses(validDeptCourses);
+          }
+          setLessons(validLessons);
+
+          persistStudentLessonsFast(
+            currentStudentId,
+            validLessons,
+            validDeptCourses
+          );
+        }
       } catch (error) {
         if (error.name === 'CanceledError' || error.code === 'ERR_CANCELED') {
           return;
@@ -1198,7 +1217,7 @@ const StudentLessons = () => {
       if (
         document.visibilityState === 'visible' &&
         !playingVideo &&
-        Date.now() - STUDENT_LESSONS_MEM_CACHE.lastSyncedAt > 10000
+        Date.now() - STUDENT_LESSONS_MEM_CACHE.lastSyncedAt > 2000
       ) {
         fetchLessons(true);
       }
@@ -1208,7 +1227,7 @@ const StudentLessons = () => {
       if (document.visibilityState === 'visible' && !playingVideo) {
         fetchLessons(true);
       }
-    }, 15000);
+    }, 10000);
 
     window.addEventListener('focus', handleVisibilityOrFocus);
     document.addEventListener('visibilitychange', handleVisibilityOrFocus);
@@ -1687,7 +1706,7 @@ const StudentLessons = () => {
   const handleSelectCourseFolder = (folder) => {
     setSelectedCourseId(String(folder.courseId));
     // ✅ ទាញទិន្នន័យថ្មីតែនៅពេល Cache ហួស 25 វិនាទីប៉ុណ្ណោះ (មិនបាញ់ API រាល់ពេលចុចទេ)
-    if (Date.now() - STUDENT_LESSONS_MEM_CACHE.lastSyncedAt > 10000) {
+    if (Date.now() - STUDENT_LESSONS_MEM_CACHE.lastSyncedAt > 2000) {
       fetchLessons(true);
     }
     if (folder.docsItems.length === 0 && folder.vidsItems.length > 0) {
