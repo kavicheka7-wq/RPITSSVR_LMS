@@ -540,7 +540,7 @@ const ViewAttendance = () => {
         STUDENT_ATT_MEM_CACHE.uid === currentStudentId &&
         Array.isArray(STUDENT_ATT_MEM_CACHE.attendance) &&
         STUDENT_ATT_MEM_CACHE.attendance.length > 0 &&
-        now - STUDENT_ATT_MEM_CACHE.lastSyncedAt < 30000
+        now - STUDENT_ATT_MEM_CACHE.lastSyncedAt < 2000
       ) {
         return;
       }
@@ -637,10 +637,10 @@ const ViewAttendance = () => {
   useEffect(() => {
     fetchAttendance(false);
 
-    const handleVisibilityOrFocus = () => {
+   const handleVisibilityOrFocus = () => {
       if (
         document.visibilityState === 'visible' &&
-        Date.now() - STUDENT_ATT_MEM_CACHE.lastSyncedAt > 20000
+        Date.now() - STUDENT_ATT_MEM_CACHE.lastSyncedAt > 2000
       ) {
         fetchAttendance(true);
       }
@@ -650,7 +650,7 @@ const ViewAttendance = () => {
       if (document.visibilityState === 'visible') {
         fetchAttendance(true);
       }
-    }, 60000);
+    }, 10000);
 
     window.addEventListener('focus', handleVisibilityOrFocus);
     document.addEventListener('visibilitychange', handleVisibilityOrFocus);

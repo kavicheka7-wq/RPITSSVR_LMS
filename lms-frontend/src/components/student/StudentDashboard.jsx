@@ -209,47 +209,53 @@ const syncDashboardTasksAndPrefetch = (
 ) => {
   const effectiveUid = uid || 'default_student';
 
-  // ១. ទាញកិច្ចការ កម្រងសំណួរ និងពិន្ទុព្រមគ្នាភ្លាមៗ
+  // ១. ទាញកិច្ចការ កម្រងសំណួរ និងពិន្ទុព្រមគ្នាភ្លាមៗ (Update តែពេលមានទិន្នន័យថ្មី)
   Promise.allSettled([
     api.get('/student/assignments', { params: { per_page: 50 } }).then((res) => {
       if (res.data?.error_debug) return;
       const data = extractArrayFromRes(res.data);
-      STUDENT_DASH_MEM_CACHE.assignments = data;
-      if (typeof onAssignmentsSynced === 'function') onAssignmentsSynced(data);
-      runWhenIdle(() => {
-        try {
-          const str = JSON.stringify(data);
-          localStorage.setItem(getAssignmentsCacheKey(effectiveUid), str);
-          localStorage.setItem(CACHE_KEY_SHARED_ASSIGNMENTS, str);
-        } catch {}
-      });
+      const newStr = JSON.stringify(data);
+      if (JSON.stringify(STUDENT_DASH_MEM_CACHE.assignments) !== newStr) {
+        STUDENT_DASH_MEM_CACHE.assignments = data;
+        if (typeof onAssignmentsSynced === 'function') onAssignmentsSynced(data);
+        runWhenIdle(() => {
+          try {
+            localStorage.setItem(getAssignmentsCacheKey(effectiveUid), newStr);
+            localStorage.setItem(CACHE_KEY_SHARED_ASSIGNMENTS, newStr);
+          } catch {}
+        });
+      }
     }),
     api.get('/student/quizzes', { params: { per_page: 50 } }).then((res) => {
       if (res.data?.error_debug) return;
       const data = extractArrayFromRes(res.data);
-      STUDENT_DASH_MEM_CACHE.quizzes = data;
-      if (typeof onQuizzesSynced === 'function') onQuizzesSynced(data);
-      runWhenIdle(() => {
-        try {
-          const str = JSON.stringify(data);
-          localStorage.setItem(getQuizzesCacheKey(effectiveUid), str);
-          localStorage.setItem(CACHE_KEY_SHARED_QUIZZES, str);
-        } catch {}
-      });
+      const newStr = JSON.stringify(data);
+      if (JSON.stringify(STUDENT_DASH_MEM_CACHE.quizzes) !== newStr) {
+        STUDENT_DASH_MEM_CACHE.quizzes = data;
+        if (typeof onQuizzesSynced === 'function') onQuizzesSynced(data);
+        runWhenIdle(() => {
+          try {
+            localStorage.setItem(getQuizzesCacheKey(effectiveUid), newStr);
+            localStorage.setItem(CACHE_KEY_SHARED_QUIZZES, newStr);
+          } catch {}
+        });
+      }
     }),
     api.get('/student/scores').then((res) => {
       if (res.data?.error_debug) return;
       const data = extractArrayFromRes(res.data);
       const slim = stripHeavyBase64FromCourses(data);
-      STUDENT_DASH_MEM_CACHE.scores = slim;
-      if (typeof onScoresSynced === 'function') onScoresSynced(slim);
-      runWhenIdle(() => {
-        try {
-          const str = JSON.stringify(slim);
-          localStorage.setItem(getScoresCacheKey(effectiveUid), str);
-          localStorage.setItem(CACHE_KEY_SHARED_SCORES, str);
-        } catch {}
-      });
+      const newStr = JSON.stringify(slim);
+      if (JSON.stringify(STUDENT_DASH_MEM_CACHE.scores) !== newStr) {
+        STUDENT_DASH_MEM_CACHE.scores = slim;
+        if (typeof onScoresSynced === 'function') onScoresSynced(slim);
+        runWhenIdle(() => {
+          try {
+            localStorage.setItem(getScoresCacheKey(effectiveUid), newStr);
+            localStorage.setItem(CACHE_KEY_SHARED_SCORES, newStr);
+          } catch {}
+        });
+      }
     }),
   ]);
 
@@ -1147,17 +1153,51 @@ const StudentDashboard = () => {
             [];
           const validEnrollments = Array.isArray(rawCourses) ? rawCourses : [];
 
-          setStats(newStats);
+         const statsChanged =
+            JSON.stringify(STUDENT_DASH_MEM_CACHE.stats) !== JSON.stringify(newStats);
+
+          if (statsChanged) {
+            setStats(newStats);
+            STUDENT_DASH_MEM_CACHE.stats = newStats;
+            runWhenIdle(() => {
+              try {
+                localStorage.setItem(
+                  getStatsCacheKey(currentStudentId),
+                  JSON.stringify(newStats)
+                );
+              } catch {}
+            });
+          }
+
           if (
             validEnrollments.length > 0 ||
             !STUDENT_DASH_MEM_CACHE.enrollments?.length
           ) {
-            setEnrollments(validEnrollments);
-            STUDENT_DASH_MEM_CACHE.enrollments = validEnrollments;
+            const slimEnrollments = stripHeavyBase64FromCourses(validEnrollments);
+            if (
+              JSON.stringify(STUDENT_DASH_MEM_CACHE.enrollments) !==
+              JSON.stringify(slimEnrollments)
+            ) {
+              setEnrollments(validEnrollments);
+              STUDENT_DASH_MEM_CACHE.enrollments = validEnrollments;
+              runWhenIdle(() => {
+                try {
+                  if (slimEnrollments.length > 0) {
+                    localStorage.setItem(
+                      getEnrollmentsCacheKey(currentStudentId),
+                      JSON.stringify(slimEnrollments)
+                    );
+                    localStorage.setItem(
+                      CACHE_KEY_SHARED_ENROLLMENTS,
+                      JSON.stringify(slimEnrollments)
+                    );
+                  }
+                } catch {}
+              });
+            }
           }
 
           STUDENT_DASH_MEM_CACHE.uid = currentStudentId;
-          STUDENT_DASH_MEM_CACHE.stats = newStats;
           STUDENT_DASH_MEM_CACHE.lastSyncedAt = Date.now();
 
           if (
@@ -1240,7 +1280,7 @@ const StudentDashboard = () => {
       if (document.visibilityState === 'visible') {
         fetchDashboardData(true);
       }
-    }, 5000);
+    }, 10000);
 
     window.addEventListener('focus', handleVisibilityOrFocus);
     document.addEventListener('visibilitychange', handleVisibilityOrFocus);
