@@ -1042,7 +1042,7 @@ const StudentLessons = () => {
         cachedForUser.length > 0 &&
         Array.isArray(cachedDeptCrs) &&
         cachedDeptCrs.length > 0 &&
-        now - STUDENT_LESSONS_MEM_CACHE.lastSyncedAt < 30000
+        now - STUDENT_LESSONS_MEM_CACHE.lastSyncedAt < 2000
       ) {
         return;
       }
@@ -1198,7 +1198,7 @@ const StudentLessons = () => {
       if (
         document.visibilityState === 'visible' &&
         !playingVideo &&
-        Date.now() - STUDENT_LESSONS_MEM_CACHE.lastSyncedAt > 20000
+        Date.now() - STUDENT_LESSONS_MEM_CACHE.lastSyncedAt > 2000
       ) {
         fetchLessons(true);
       }
@@ -1208,7 +1208,7 @@ const StudentLessons = () => {
       if (document.visibilityState === 'visible' && !playingVideo) {
         fetchLessons(true);
       }
-    }, 60000);
+    }, 5000);
 
     window.addEventListener('focus', handleVisibilityOrFocus);
     document.addEventListener('visibilitychange', handleVisibilityOrFocus);
@@ -1687,7 +1687,7 @@ const StudentLessons = () => {
   const handleSelectCourseFolder = (folder) => {
     setSelectedCourseId(String(folder.courseId));
     // ✅ ទាញទិន្នន័យថ្មីតែនៅពេល Cache ហួស 25 វិនាទីប៉ុណ្ណោះ (មិនបាញ់ API រាល់ពេលចុចទេ)
-    if (Date.now() - STUDENT_LESSONS_MEM_CACHE.lastSyncedAt > 25000) {
+    if (Date.now() - STUDENT_LESSONS_MEM_CACHE.lastSyncedAt > 2000) {
       fetchLessons(true);
     }
     if (folder.docsItems.length === 0 && folder.vidsItems.length > 0) {

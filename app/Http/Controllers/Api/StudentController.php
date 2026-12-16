@@ -615,7 +615,7 @@ class StudentController extends Controller
             $student = auth()->user();
             $cacheKey = "student_dashboard_fast_v5_{$student->id}";
 
-            $payload = Cache::remember($cacheKey, 30, function () use ($student) {
+           $payload = Cache::remember($cacheKey, 5, function () use ($student) {
                 $studentIds = $this->getStudentAllIds($student);
 
                 $enrollments = Enrollment::whereIn('student_id', $studentIds)

@@ -1104,7 +1104,7 @@ const StudentDashboard = () => {
         Number(cachedSt.total_courses) > 0 &&
         Array.isArray(cachedEnr) &&
         cachedEnr.length > 0 &&
-        now - STUDENT_DASH_MEM_CACHE.lastSyncedAt < 25000
+        now - STUDENT_DASH_MEM_CACHE.lastSyncedAt < 2000
       ) {
         return;
       }
@@ -1227,10 +1227,10 @@ const StudentDashboard = () => {
   useEffect(() => {
     fetchDashboardData(false);
 
-    const handleVisibilityOrFocus = () => {
+   const handleVisibilityOrFocus = () => {
       if (
         document.visibilityState === 'visible' &&
-        Date.now() - STUDENT_DASH_MEM_CACHE.lastSyncedAt > 5000
+        Date.now() - STUDENT_DASH_MEM_CACHE.lastSyncedAt > 2000
       ) {
         fetchDashboardData(true);
       }
@@ -1240,7 +1240,7 @@ const StudentDashboard = () => {
       if (document.visibilityState === 'visible') {
         fetchDashboardData(true);
       }
-    }, 30000);
+    }, 5000);
 
     window.addEventListener('focus', handleVisibilityOrFocus);
     document.addEventListener('visibilitychange', handleVisibilityOrFocus);
