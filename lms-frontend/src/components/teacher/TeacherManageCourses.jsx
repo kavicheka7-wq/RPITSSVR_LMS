@@ -242,62 +242,93 @@ const TeacherManageCourses = () => {
   // ============================================================================
   // 📌 ផ្នែកទី២៖ ធ្វើបច្ចុប្បន្នភាពទិន្នន័យមុខវិជ្ជាដោយមិនរាំងស្ទះ UI (30s Cache TTL)
   // ============================================================================
-  const fetchCourses = useCallback(async () => {
-    const now = Date.now();
-    const cachedForUser =
-      TEACHER_COURSES_MEM_CACHE.courses !== null
-        ? TEACHER_COURSES_MEM_CACHE.courses
-        : readStorageJson(getTeacherCoursesCacheKey(currentTeacherId), null);
+  const fetchCourses = useCallback(
+    async (forceRefresh = false) => {
+      const now = Date.now();
+      const cachedForUser =
+        TEACHER_COURSES_MEM_CACHE.courses !== null
+          ? TEACHER_COURSES_MEM_CACHE.courses
+          : readStorageJson(getTeacherCoursesCacheKey(currentTeacherId), null);
 
-    if (Array.isArray(cachedForUser)) {
-      setCourses(cachedForUser);
-      TEACHER_COURSES_MEM_CACHE.courses = cachedForUser;
+      if (!forceRefresh && Array.isArray(cachedForUser)) {
+        setCourses(cachedForUser);
+        TEACHER_COURSES_MEM_CACHE.courses = cachedForUser;
 
-      if (
-        TEACHER_COURSES_MEM_CACHE.uid === currentTeacherId &&
-        cachedForUser.length > 0 &&
-        now - TEACHER_COURSES_MEM_CACHE.lastSyncedAt < 30000
-      ) {
-        return;
+        if (
+          TEACHER_COURSES_MEM_CACHE.uid === currentTeacherId &&
+          cachedForUser.length > 0 &&
+          now - TEACHER_COURSES_MEM_CACHE.lastSyncedAt < 2000
+        ) {
+          return;
+        }
       }
-    }
 
-    if (abortControllerRef.current) {
-      abortControllerRef.current.abort();
-    }
-    const controller = new AbortController();
-    abortControllerRef.current = controller;
-
-    try {
-      const response = await api.get('/teacher/courses', {
-        signal: controller.signal,
-      });
-      const rawData = response.data?.data ?? response.data ?? [];
-      const coursesData = Array.isArray(rawData)
-        ? rawData
-        : Array.isArray(rawData?.data)
-        ? rawData.data
-        : [];
-
-      setCourses(coursesData);
-      TEACHER_COURSES_MEM_CACHE.uid = currentTeacherId;
-      TEACHER_COURSES_MEM_CACHE.courses = coursesData;
-      TEACHER_COURSES_MEM_CACHE.lastSyncedAt = Date.now();
-
-      persistTeacherCoursesFast(currentTeacherId, coursesData);
-    } catch (error) {
-      if (error.name === 'CanceledError' || error.code === 'ERR_CANCELED') {
-        return;
+      if (abortControllerRef.current) {
+        abortControllerRef.current.abort();
       }
-      console.error('Error fetching courses:', error);
-    }
-  }, [currentTeacherId]);
+      const controller = new AbortController();
+      abortControllerRef.current = controller;
+
+      try {
+        const response = await api.get('/teacher/courses', {
+          signal: controller.signal,
+        });
+        const rawData = response.data?.data ?? response.data ?? [];
+        const coursesData = Array.isArray(rawData)
+          ? rawData
+          : Array.isArray(rawData?.data)
+          ? rawData.data
+          : [];
+
+        const hasChanged =
+          JSON.stringify(TEACHER_COURSES_MEM_CACHE.courses) !==
+          JSON.stringify(coursesData);
+
+        TEACHER_COURSES_MEM_CACHE.uid = currentTeacherId;
+        TEACHER_COURSES_MEM_CACHE.lastSyncedAt = Date.now();
+
+        if (hasChanged) {
+          TEACHER_COURSES_MEM_CACHE.courses = coursesData;
+          setCourses(coursesData);
+          persistTeacherCoursesFast(currentTeacherId, coursesData);
+        }
+      } catch (error) {
+        if (error.name === 'CanceledError' || error.code === 'ERR_CANCELED') {
+          return;
+        }
+        console.error('Error fetching courses:', error);
+      }
+    },
+    [currentTeacherId]
+  );
 
   useEffect(() => {
     setSelectedDept('all');
     setSearchTerm('');
-    fetchCourses();
+    fetchCourses(false);
+
+    const handleVisibilityOrFocus = () => {
+      if (
+        document.visibilityState === 'visible' &&
+        Date.now() - TEACHER_COURSES_MEM_CACHE.lastSyncedAt > 2000
+      ) {
+        fetchCourses(true);
+      }
+    };
+
+    const syncInterval = setInterval(() => {
+      if (document.visibilityState === 'visible') {
+        fetchCourses(true);
+      }
+    }, 10000);
+
+    window.addEventListener('focus', handleVisibilityOrFocus);
+    document.addEventListener('visibilitychange', handleVisibilityOrFocus);
+
     return () => {
+      clearInterval(syncInterval);
+      window.removeEventListener('focus', handleVisibilityOrFocus);
+      document.removeEventListener('visibilitychange', handleVisibilityOrFocus);
       if (abortControllerRef.current) {
         abortControllerRef.current.abort();
       }

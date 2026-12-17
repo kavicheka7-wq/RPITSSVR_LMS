@@ -569,131 +569,200 @@ const TeacherManageStudents = () => {
   }, [initialRouteCourseId, students, courseMap]);
 
   // ============================================================================
-  // 📌 ផ្នែកទី២៖ ទាញយកទិន្នន័យដោយឯករាជ្យមិនរង់ចាំគ្នា (Non-Blocking 0ms Sync)
+  // 📌 ផ្នែកទី២៖ ទាញយកទិន្នន័យដោយឯករាជ្យ + Auto-Sync (10s) & Tab Focus (2s)
   // ============================================================================
-  useEffect(() => {
-    let isMounted = true;
+  const buildStudentsSig = useCallback((list) => {
+    return (Array.isArray(list) ? list : [])
+      .map((s) =>
+        [
+          s.id,
+          s.student_code,
+          s.first_name,
+          s.last_name,
+          s.gender,
+          s.email,
+          s.phone,
+          s.batch_year,
+          s.degree_level,
+          s.study_shift,
+          s.user?.status ?? s.status,
+          s.department?.id ?? s.department_id,
+          extractStudentCourseIds(s).join(','),
+          s.is_enrolled_with_teacher,
+          typeof s.profile_image === 'string'
+            ? `${s.profile_image.length}:${s.profile_image.slice(0, 40)}`
+            : '',
+        ].join(':')
+      )
+      .join('|');
+  }, []);
 
-    const cachedStd = readStorageJson(
-      getStudentsCacheKey(currentTeacherId),
-      null
-    );
-    const cachedCrs = readStorageJson(
-      getCoursesCacheKey(currentTeacherId),
-      null
-    );
-    const cachedMap = readStorageJson(
-      getCourseMapCacheKey(currentTeacherId),
-      null
-    );
+  const fetchStudentsAndCourses = useCallback(
+    async (forceRefresh = false) => {
+      if (!forceRefresh) {
+        const cachedStd = readStorageJson(
+          getStudentsCacheKey(currentTeacherId),
+          null
+        );
+        const cachedCrs = readStorageJson(
+          getCoursesCacheKey(currentTeacherId),
+          null
+        );
+        const cachedMap = readStorageJson(
+          getCourseMapCacheKey(currentTeacherId),
+          null
+        );
 
-    if (Array.isArray(cachedStd)) {
-      const hydrated = hydrateStudentsWithAvatars(cachedStd);
-      setStudents(hydrated);
-      MEMORY_CACHE.students = hydrated;
-    }
-    if (Array.isArray(cachedCrs)) {
-      setCourses(cachedCrs);
-      MEMORY_CACHE.courses = cachedCrs;
-    }
-    if (cachedMap) {
-      setCourseMap(cachedMap);
-      MEMORY_CACHE.courseMap = cachedMap;
-    }
-
-    const now = Date.now();
-    if (
-      MEMORY_CACHE.uid === currentTeacherId &&
-      Array.isArray(MEMORY_CACHE.students) &&
-      MEMORY_CACHE.students.length > 0 &&
-      Array.isArray(MEMORY_CACHE.courses) &&
-      MEMORY_CACHE.courseMap &&
-      now - MEMORY_CACHE.lastFetchedAt < 25000
-    ) {
-      return;
-    }
-
-    if (abortControllerRef.current) {
-      abortControllerRef.current.abort();
-    }
-    const controller = new AbortController();
-    abortControllerRef.current = controller;
-
-    api
-      .get('/teacher/students', { signal: controller.signal })
-      .then((stdRes) => {
-        if (!isMounted) return;
-        const rawStd = stdRes.data?.data ?? stdRes.data ?? [];
-        const latestStudents = Array.isArray(rawStd)
-          ? rawStd
-          : Array.isArray(rawStd?.data)
-          ? rawStd.data
-          : [];
-
-        // ✅ រក្សាទុកបញ្ជីសិស្ស និងរូបភាព HD នៅពេលទំនេរ
-        persistStudentsAndAvatarsSafely(currentTeacherId, latestStudents);
-
-        const hydrated = hydrateStudentsWithAvatars(latestStudents);
-        setStudents(hydrated);
-        MEMORY_CACHE.students = hydrated;
-        MEMORY_CACHE.lastFetchedAt = Date.now();
-
-        if (stdRes.data?.course_students_map) {
-          setCourseMap(stdRes.data.course_students_map);
-          MEMORY_CACHE.courseMap = stdRes.data.course_students_map;
-          runWhenIdle(() => {
-            try {
-              const mapStr = JSON.stringify(stdRes.data.course_students_map);
-              sessionStorage.setItem(
-                getCourseMapCacheKey(currentTeacherId),
-                mapStr
-              );
-              localStorage.setItem(
-                getCourseMapCacheKey(currentTeacherId),
-                mapStr
-              );
-              localStorage.setItem(CACHE_KEY_SHARED_MAP, mapStr);
-            } catch (e) {}
-          });
+        if (Array.isArray(cachedStd)) {
+          const hydrated = hydrateStudentsWithAvatars(cachedStd);
+          setStudents(hydrated);
+          MEMORY_CACHE.students = hydrated;
         }
-      })
-      .catch((error) => {
-        if (error.name === 'CanceledError' || error.code === 'ERR_CANCELED') {
-          return;
+        if (Array.isArray(cachedCrs)) {
+          setCourses(cachedCrs);
+          MEMORY_CACHE.courses = cachedCrs;
         }
-        console.error('Error syncing teacher students:', error);
-      });
+        if (cachedMap) {
+          setCourseMap(cachedMap);
+          MEMORY_CACHE.courseMap = cachedMap;
+        }
+      }
 
-    api
-      .get('/teacher/courses', { signal: controller.signal })
-      .then((crsRes) => {
-        if (!isMounted) return;
-        const rawCrs = crsRes.data?.data ?? crsRes.data ?? [];
-        const latestCourses = Array.isArray(rawCrs)
-          ? rawCrs
-          : Array.isArray(rawCrs?.data)
-          ? rawCrs.data
-          : [];
-        setCourses(latestCourses);
-        MEMORY_CACHE.courses = latestCourses;
-        runWhenIdle(() => {
-          try {
-            const crsStr = JSON.stringify(latestCourses);
-            sessionStorage.setItem(getCoursesCacheKey(currentTeacherId), crsStr);
-            localStorage.setItem(getCoursesCacheKey(currentTeacherId), crsStr);
-            localStorage.setItem(CACHE_KEY_SHARED_COURSES, crsStr);
-          } catch (e) {}
+      const now = Date.now();
+      if (
+        !forceRefresh &&
+        MEMORY_CACHE.uid === currentTeacherId &&
+        Array.isArray(MEMORY_CACHE.students) &&
+        MEMORY_CACHE.students.length > 0 &&
+        Array.isArray(MEMORY_CACHE.courses) &&
+        MEMORY_CACHE.courseMap &&
+        now - MEMORY_CACHE.lastFetchedAt < 2000
+      ) {
+        return;
+      }
+
+      if (abortControllerRef.current) {
+        abortControllerRef.current.abort();
+      }
+      const controller = new AbortController();
+      abortControllerRef.current = controller;
+
+      api
+        .get('/teacher/students', { signal: controller.signal })
+        .then((stdRes) => {
+          const rawStd = stdRes.data?.data ?? stdRes.data ?? [];
+          const latestStudents = Array.isArray(rawStd)
+            ? rawStd
+            : Array.isArray(rawStd?.data)
+            ? rawStd.data
+            : [];
+
+          const hydrated = hydrateStudentsWithAvatars(latestStudents);
+          const studentsChanged =
+            buildStudentsSig(MEMORY_CACHE.students) !==
+            buildStudentsSig(hydrated);
+
+          MEMORY_CACHE.uid = currentTeacherId;
+          MEMORY_CACHE.lastFetchedAt = Date.now();
+
+          if (studentsChanged) {
+            persistStudentsAndAvatarsSafely(currentTeacherId, latestStudents);
+            setStudents(hydrated);
+            MEMORY_CACHE.students = hydrated;
+          }
+
+          if (stdRes.data?.course_students_map) {
+            const newMapStr = JSON.stringify(stdRes.data.course_students_map);
+            if (JSON.stringify(MEMORY_CACHE.courseMap) !== newMapStr) {
+              setCourseMap(stdRes.data.course_students_map);
+              MEMORY_CACHE.courseMap = stdRes.data.course_students_map;
+              runWhenIdle(() => {
+                try {
+                  sessionStorage.setItem(
+                    getCourseMapCacheKey(currentTeacherId),
+                    newMapStr
+                  );
+                  localStorage.setItem(
+                    getCourseMapCacheKey(currentTeacherId),
+                    newMapStr
+                  );
+                  localStorage.setItem(CACHE_KEY_SHARED_MAP, newMapStr);
+                } catch (e) {}
+              });
+            }
+          }
+        })
+        .catch((error) => {
+          if (error.name === 'CanceledError' || error.code === 'ERR_CANCELED') {
+            return;
+          }
+          console.error('Error syncing teacher students:', error);
         });
-      })
-      .catch(() => {});
+
+      api
+        .get('/teacher/courses', { signal: controller.signal })
+        .then((crsRes) => {
+          const rawCrs = crsRes.data?.data ?? crsRes.data ?? [];
+          const latestCourses = Array.isArray(rawCrs)
+            ? rawCrs
+            : Array.isArray(rawCrs?.data)
+            ? rawCrs.data
+            : [];
+
+          const newCrsStr = JSON.stringify(latestCourses);
+          if (JSON.stringify(MEMORY_CACHE.courses) !== newCrsStr) {
+            setCourses(latestCourses);
+            MEMORY_CACHE.courses = latestCourses;
+            runWhenIdle(() => {
+              try {
+                sessionStorage.setItem(
+                  getCoursesCacheKey(currentTeacherId),
+                  newCrsStr
+                );
+                localStorage.setItem(
+                  getCoursesCacheKey(currentTeacherId),
+                  newCrsStr
+                );
+                localStorage.setItem(CACHE_KEY_SHARED_COURSES, newCrsStr);
+              } catch (e) {}
+            });
+          }
+        })
+        .catch(() => {});
+    },
+    [currentTeacherId, buildStudentsSig]
+  );
+
+  useEffect(() => {
+    fetchStudentsAndCourses(false);
+
+    const handleVisibilityOrFocus = () => {
+      if (
+        document.visibilityState === 'visible' &&
+        Date.now() - MEMORY_CACHE.lastFetchedAt > 2000
+      ) {
+        fetchStudentsAndCourses(true);
+      }
+    };
+
+    const syncInterval = setInterval(() => {
+      if (document.visibilityState === 'visible') {
+        fetchStudentsAndCourses(true);
+      }
+    }, 10000);
+
+    window.addEventListener('focus', handleVisibilityOrFocus);
+    document.addEventListener('visibilitychange', handleVisibilityOrFocus);
 
     return () => {
-      isMounted = false;
+      clearInterval(syncInterval);
+      window.removeEventListener('focus', handleVisibilityOrFocus);
+      document.removeEventListener('visibilitychange', handleVisibilityOrFocus);
       if (abortControllerRef.current) {
         abortControllerRef.current.abort();
       }
     };
-  }, [currentTeacherId]);
+  }, [fetchStudentsAndCourses]);
 
   // ============================================================================
   // 📌 ផ្នែកទី៣៖ ការគណនាចំនួនសិស្សលើកាតឆ្នាំទី១-ទី៤ និងការច្រោះមុខវិជ្ជា

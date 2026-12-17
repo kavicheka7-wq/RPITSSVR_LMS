@@ -1017,6 +1017,13 @@ const TeacherManageGrades = () => {
   const [savingRowId, setSavingRowId] = useState(null);
   const [savingAll, setSavingAll] = useState(false);
   const abortControllerRef = useRef(null);
+  const masterAbortControllerRef = useRef(null);
+  const dirtyStudentIdsRef = useRef(new Set());
+  const isSavingRef = useRef(false);
+
+  useEffect(() => {
+    isSavingRef.current = Boolean(savingRowId !== null || savingAll);
+  }, [savingRowId, savingAll]);
 
   // ✅ គាំទ្រទាំងរូបភាព Base64 Data URI ក្នុង Database លើ Railway និង URL ធម្មតា
   const getProfileImageUrl = useCallback((imagePath) => {
@@ -1167,115 +1174,274 @@ const TeacherManageGrades = () => {
     } catch {}
   };
 
+ // ============================================================================
+  // 📌 ផ្នែកទី២៖ ទាញយកទិន្នន័យដោយឯករាជ្យ + Auto-Sync (10s) & Tab Focus (2s)
   // ============================================================================
-  // 📌 ផ្នែកទី២៖ ទាញយកទិន្នន័យដោយឯករាជ្យមិនរង់ចាំគ្នា (Non-Blocking 0ms Sync)
-  // ============================================================================
-  useEffect(() => {
-    let isMounted = true;
+  const buildStudentsSig = useCallback((list) => {
+    return (Array.isArray(list) ? list : [])
+      .map((s) =>
+        [
+          s.id,
+          s.user_id,
+          s.student_code,
+          s.first_name,
+          s.last_name,
+          s.gender,
+          s.batch_year,
+          s.study_shift,
+          extractStudentCourseIds(s).join(','),
+          s.is_enrolled_with_teacher,
+          typeof s.profile_image === 'string'
+            ? `${s.profile_image.length}:${s.profile_image.slice(0, 40)}`
+            : '',
+        ].join(':')
+      )
+      .join('|');
+  }, []);
 
-    const cachedStd = readStorageJson(
-      getStudentsCacheKey(currentTeacherId),
-      null
-    );
-    const cachedCrs = readStorageJson(
-      getCoursesCacheKey(currentTeacherId),
-      null
-    );
-    const cachedMap = readStorageJson(
-      getCourseMapCacheKey(currentTeacherId),
-      null
-    );
+  const buildScoresSig = useCallback((list) => {
+    return (Array.isArray(list) ? list : [])
+      .map((r) =>
+        [
+          r.student_id,
+          r.student_record_id,
+          r.student_code,
+          r.student_name,
+          r.gender,
+          r.batch_year,
+          r.study_shift,
+          r.assignment_score,
+          r.auto_assignment_score,
+          r.quiz_score,
+          r.auto_quiz_score,
+          r.midterm_score,
+          r.exam_score,
+          r.final_score,
+          r.grade_letter,
+          typeof r.profile_image === 'string'
+            ? `${r.profile_image.length}:${r.profile_image.slice(0, 40)}`
+            : '',
+        ].join(':')
+      )
+      .join('|');
+  }, []);
 
-    if (Array.isArray(cachedStd)) {
-      const hydrated = hydrateStudentsWithAvatars(cachedStd);
-      setAllStudents(hydrated);
-      GRADES_MEM_CACHE.allStudents = hydrated;
-    }
-    if (Array.isArray(cachedCrs)) {
-      setCourses(cachedCrs);
-      GRADES_MEM_CACHE.courses = cachedCrs;
-    }
-    if (cachedMap) {
-      setCourseMap(cachedMap);
-      GRADES_MEM_CACHE.courseMap = cachedMap;
-    }
+  const fetchScoresInBackground = useCallback(
+    async (yearKey, courseId, forceRefresh = false) => {
+      if (!courseId || dirtyStudentIdsRef.current.size > 0 || isSavingRef.current) {
+        return;
+      }
+      const cid = String(courseId);
 
-    const now = Date.now();
-    if (
-      GRADES_MEM_CACHE.uid === currentTeacherId &&
-      Array.isArray(GRADES_MEM_CACHE.allStudents) &&
-      GRADES_MEM_CACHE.allStudents.length > 0 &&
-      Array.isArray(GRADES_MEM_CACHE.courses) &&
-      now - GRADES_MEM_CACHE.lastSyncedMasterAt < 30000
-    ) {
-      return;
-    }
+      // ✅ Cache TTL 2 វិនាទី
+      if (
+        !forceRefresh &&
+        GRADES_MEM_CACHE.scoresByCourse[cid] &&
+        Date.now() - (GRADES_MEM_CACHE.lastSyncedScoresAt[cid] || 0) < 2000
+      ) {
+        return;
+      }
 
-    // ១. ទាញបញ្ជីសិស្សមុនគេ និងរក្សារូបភាព HD ទុកក្នុង Avatar Dictionary នៅពេលទំនេរ
-    api
-      .get('/teacher/students')
-      .then((stdRes) => {
-        if (!isMounted) return;
-        const rawStd = stdRes.data?.data || stdRes.data || [];
-        const latestStudents = Array.isArray(rawStd) ? rawStd : [];
+      if (abortControllerRef.current) {
+        abortControllerRef.current.abort();
+      }
+      const controller = new AbortController();
+      abortControllerRef.current = controller;
 
-        persistStudentsAndAvatarsSafely(currentTeacherId, latestStudents);
-
-        const hydrated = hydrateStudentsWithAvatars(latestStudents);
-        setAllStudents(hydrated);
-        GRADES_MEM_CACHE.allStudents = hydrated;
-        GRADES_MEM_CACHE.lastSyncedMasterAt = Date.now();
-
-        if (stdRes.data?.course_students_map) {
-          setCourseMap(stdRes.data.course_students_map);
-          GRADES_MEM_CACHE.courseMap = stdRes.data.course_students_map;
-          runWhenIdle(() => {
-            try {
-              const mapStr = JSON.stringify(stdRes.data.course_students_map);
-              sessionStorage.setItem(
-                getCourseMapCacheKey(currentTeacherId),
-                mapStr
-              );
-              localStorage.setItem(
-                getCourseMapCacheKey(currentTeacherId),
-                mapStr
-              );
-              localStorage.setItem(CACHE_KEY_SHARED_MAP, mapStr);
-            } catch {}
-          });
-        }
-      })
-      .catch(() => {});
-
-    // ២. ទាញមុខវិជ្ជានៅផ្ទៃខាងក្រោយដោយឯករាជ្យ
-    api
-      .get('/teacher/courses')
-      .then((crsRes) => {
-        if (!isMounted) return;
-        const rawCrs = crsRes.data?.data || crsRes.data || [];
-        const latestCourses = Array.isArray(rawCrs) ? rawCrs : [];
-        setCourses(latestCourses);
-        GRADES_MEM_CACHE.courses = latestCourses;
-        runWhenIdle(() => {
-          try {
-            const crsStr = JSON.stringify(latestCourses);
-            sessionStorage.setItem(getCoursesCacheKey(currentTeacherId), crsStr);
-            localStorage.setItem(getCoursesCacheKey(currentTeacherId), crsStr);
-            localStorage.setItem(CACHE_KEY_SHARED_COURSES, crsStr);
-          } catch {}
+      try {
+        const response = await api.get(`/teacher/courses/${cid}/scores`, {
+          signal: controller.signal,
         });
-      })
-      .catch(() => {});
+        if (
+          controller.signal.aborted ||
+          dirtyStudentIdsRef.current.size > 0 ||
+          isSavingRef.current
+        ) {
+          return;
+        }
 
-    return () => {
-      isMounted = false;
-    };
-  }, [currentTeacherId]);
+        const scoresData = response.data?.data || response.data || [];
+        const formattedFromApi = formatScoresList(scoresData, cid);
+        GRADES_MEM_CACHE.lastSyncedScoresAt[cid] = Date.now();
 
-  // ពេលជ្រើសរើសកាតឆ្នាំសិក្សា ឬមុខវិជ្ជា៖ បង្ហាញសិស្សភ្លាមៗក្នុង 0 វិនាទី
+        const mergedWithEnrolled = buildInstantCourseScores(
+          yearKey,
+          cid,
+          GRADES_MEM_CACHE.allStudents || [],
+          GRADES_MEM_CACHE.courseMap || {},
+          formattedFromApi
+        );
+
+        const hasChanged =
+          buildScoresSig(GRADES_MEM_CACHE.scoresByCourse[cid]) !==
+          buildScoresSig(mergedWithEnrolled);
+
+        if (hasChanged) {
+          GRADES_MEM_CACHE.scoresByCourse[cid] = mergedWithEnrolled;
+          setStudentScores(mergedWithEnrolled);
+          persistCourseScoresSafely(currentTeacherId, cid, mergedWithEnrolled);
+        }
+      } catch (error) {
+        if (error.name === 'CanceledError' || error.code === 'ERR_CANCELED') {
+          return;
+        }
+        console.error('Error fetching scores:', error);
+      }
+    },
+    [currentTeacherId, buildScoresSig]
+  );
+
+  const fetchMasterData = useCallback(
+    async (forceRefresh = false) => {
+      if (dirtyStudentIdsRef.current.size > 0 || isSavingRef.current) return;
+
+      if (!forceRefresh) {
+        const cachedStd = readStorageJson(
+          getStudentsCacheKey(currentTeacherId),
+          null
+        );
+        const cachedCrs = readStorageJson(
+          getCoursesCacheKey(currentTeacherId),
+          null
+        );
+        const cachedMap = readStorageJson(
+          getCourseMapCacheKey(currentTeacherId),
+          null
+        );
+
+        if (Array.isArray(cachedStd)) {
+          const hydrated = hydrateStudentsWithAvatars(cachedStd);
+          setAllStudents(hydrated);
+          GRADES_MEM_CACHE.allStudents = hydrated;
+        }
+        if (Array.isArray(cachedCrs)) {
+          setCourses(cachedCrs);
+          GRADES_MEM_CACHE.courses = cachedCrs;
+        }
+        if (cachedMap) {
+          setCourseMap(cachedMap);
+          GRADES_MEM_CACHE.courseMap = cachedMap;
+        }
+      }
+
+      const now = Date.now();
+      if (
+        !forceRefresh &&
+        GRADES_MEM_CACHE.uid === currentTeacherId &&
+        Array.isArray(GRADES_MEM_CACHE.allStudents) &&
+        GRADES_MEM_CACHE.allStudents.length > 0 &&
+        Array.isArray(GRADES_MEM_CACHE.courses) &&
+        now - GRADES_MEM_CACHE.lastSyncedMasterAt < 2000
+      ) {
+        return;
+      }
+
+      if (masterAbortControllerRef.current) {
+        masterAbortControllerRef.current.abort();
+      }
+      const controller = new AbortController();
+      masterAbortControllerRef.current = controller;
+
+      // ១. ទាញបញ្ជីសិស្ស និងឆែកទិន្នន័យថ្មីមុន Update
+      api
+        .get('/teacher/students', { signal: controller.signal })
+        .then((stdRes) => {
+          if (
+            controller.signal.aborted ||
+            dirtyStudentIdsRef.current.size > 0 ||
+            isSavingRef.current
+          ) {
+            return;
+          }
+          const rawStd = stdRes.data?.data || stdRes.data || [];
+          const latestStudents = Array.isArray(rawStd) ? rawStd : [];
+          const hydrated = hydrateStudentsWithAvatars(latestStudents);
+
+          const studentsChanged =
+            buildStudentsSig(GRADES_MEM_CACHE.allStudents) !==
+            buildStudentsSig(hydrated);
+
+          GRADES_MEM_CACHE.uid = currentTeacherId;
+          GRADES_MEM_CACHE.lastSyncedMasterAt = Date.now();
+
+          if (studentsChanged) {
+            persistStudentsAndAvatarsSafely(currentTeacherId, latestStudents);
+            setAllStudents(hydrated);
+            GRADES_MEM_CACHE.allStudents = hydrated;
+          }
+
+          if (stdRes.data?.course_students_map) {
+            const latestMap = stdRes.data.course_students_map;
+            const newMapStr = JSON.stringify(latestMap);
+            if (JSON.stringify(GRADES_MEM_CACHE.courseMap) !== newMapStr) {
+              setCourseMap(latestMap);
+              GRADES_MEM_CACHE.courseMap = latestMap;
+              runWhenIdle(() => {
+                try {
+                  sessionStorage.setItem(
+                    getCourseMapCacheKey(currentTeacherId),
+                    newMapStr
+                  );
+                  localStorage.setItem(
+                    getCourseMapCacheKey(currentTeacherId),
+                    newMapStr
+                  );
+                  localStorage.setItem(CACHE_KEY_SHARED_MAP, newMapStr);
+                } catch {}
+              });
+            }
+          }
+        })
+        .catch(() => {});
+
+      // ២. ទាញមុខវិជ្ជា និងឆែកទិន្នន័យថ្មីមុន Update
+      api
+        .get('/teacher/courses', { signal: controller.signal })
+        .then((crsRes) => {
+          if (
+            controller.signal.aborted ||
+            dirtyStudentIdsRef.current.size > 0 ||
+            isSavingRef.current
+          ) {
+            return;
+          }
+          const rawCrs = crsRes.data?.data || crsRes.data || [];
+          const latestCourses = Array.isArray(rawCrs) ? rawCrs : [];
+          const newCrsStr = JSON.stringify(latestCourses);
+
+          if (JSON.stringify(GRADES_MEM_CACHE.courses) !== newCrsStr) {
+            setCourses(latestCourses);
+            GRADES_MEM_CACHE.courses = latestCourses;
+            runWhenIdle(() => {
+              try {
+                sessionStorage.setItem(
+                  getCoursesCacheKey(currentTeacherId),
+                  newCrsStr
+                );
+                localStorage.setItem(
+                  getCoursesCacheKey(currentTeacherId),
+                  newCrsStr
+                );
+                localStorage.setItem(CACHE_KEY_SHARED_COURSES, newCrsStr);
+              } catch {}
+            });
+          }
+        })
+        .catch(() => {});
+    },
+    [currentTeacherId, buildStudentsSig]
+  );
+
+  // ✅ រាល់ពេលប្ដូរឆ្នាំសិក្សា ឬមុខវិជ្ជា ឱ្យ Reset ស្ថានភាពកែប្រែមិនទាន់រក្សាទុក
   useEffect(() => {
-    const cid = selectedYear !== 'all' ? String(selectedCourse || '') : '';
+    dirtyStudentIdsRef.current.clear();
+  }, [selectedYear, selectedCourse]);
 
+  // ✅ បង្ហាញសិស្សភ្លាមៗក្នុង 0ms និងទាញពិន្ទុថ្មីពី Server (មិនជាន់លុបពិន្ទុដែលគ្រូកំពុងវាយ)
+  useEffect(() => {
+    if (dirtyStudentIdsRef.current.size > 0 || isSavingRef.current) return;
+
+    const cid = selectedYear !== 'all' ? String(selectedCourse || '') : '';
     if (!cid) {
       const rowsForYear = buildInstantCourseScores(
         selectedYear,
@@ -1301,53 +1467,69 @@ const TeacherManageGrades = () => {
     );
     setStudentScores(instantScores);
 
-    fetchScoresInBackground(selectedYear, cid);
-  }, [selectedYear, selectedCourse, allStudents, courseMap, currentTeacherId]);
+    fetchScoresInBackground(selectedYear, cid, false);
+  }, [
+    selectedYear,
+    selectedCourse,
+    allStudents,
+    courseMap,
+    currentTeacherId,
+    fetchScoresInBackground,
+  ]);
 
-  const fetchScoresInBackground = async (yearKey, courseId) => {
-    if (!courseId) return;
-    const cid = String(courseId);
+  // ✅ Auto-Sync រៀងរាល់ 10 វិនាទី និងពេលប្ដូរ Tab (Cooldown 2 វិនាទី)
+  useEffect(() => {
+    fetchMasterData(false);
 
-    // ✅ ឆែក Cache មុនសិន៖ បើទើបទាញពិន្ទុមុខវិជ្ជានេះក្រោម 25 វិនាទី មិនបាច់បាញ់ API ជាន់គ្នាទេ
-    if (
-      GRADES_MEM_CACHE.scoresByCourse[cid] &&
-      Date.now() - (GRADES_MEM_CACHE.lastSyncedScoresAt[cid] || 0) < 25000
-    ) {
-      return;
-    }
-
-    if (abortControllerRef.current) {
-      abortControllerRef.current.abort();
-    }
-    const controller = new AbortController();
-    abortControllerRef.current = controller;
-
-    try {
-      const response = await api.get(`/teacher/courses/${cid}/scores`, {
-        signal: controller.signal,
-      });
-      const scoresData = response.data?.data || response.data || [];
-      const formattedFromApi = formatScoresList(scoresData, cid);
-
-      GRADES_MEM_CACHE.scoresByCourse[cid] = formattedFromApi;
-      GRADES_MEM_CACHE.lastSyncedScoresAt[cid] = Date.now();
-
-      const mergedWithEnrolled = buildInstantCourseScores(
-        yearKey,
-        cid,
-        GRADES_MEM_CACHE.allStudents || allStudents,
-        GRADES_MEM_CACHE.courseMap || courseMap,
-        formattedFromApi
-      );
-
-      setStudentScores(mergedWithEnrolled);
-      persistCourseScoresSafely(currentTeacherId, cid, mergedWithEnrolled);
-    } catch (error) {
-      if (error.name === 'CanceledError' || error.code === 'ERR_CANCELED')
+    const handleVisibilityOrFocus = () => {
+      if (
+        document.visibilityState !== 'visible' ||
+        dirtyStudentIdsRef.current.size > 0 ||
+        isSavingRef.current
+      ) {
         return;
-      console.error('Error fetching scores:', error);
-    }
-  };
+      }
+
+      if (Date.now() - GRADES_MEM_CACHE.lastSyncedMasterAt > 2000) {
+        fetchMasterData(true);
+      }
+
+      if (selectedYear !== 'all' && selectedCourse !== '') {
+        const cid = String(selectedCourse);
+        if (Date.now() - (GRADES_MEM_CACHE.lastSyncedScoresAt[cid] || 0) > 2000) {
+          fetchScoresInBackground(selectedYear, cid, true);
+        }
+      }
+    };
+
+    const syncInterval = setInterval(() => {
+      if (
+        document.visibilityState === 'visible' &&
+        dirtyStudentIdsRef.current.size === 0 &&
+        !isSavingRef.current
+      ) {
+        fetchMasterData(true);
+        if (selectedYear !== 'all' && selectedCourse !== '') {
+          fetchScoresInBackground(selectedYear, selectedCourse, true);
+        }
+      }
+    }, 10000);
+
+    window.addEventListener('focus', handleVisibilityOrFocus);
+    document.addEventListener('visibilitychange', handleVisibilityOrFocus);
+
+    return () => {
+      clearInterval(syncInterval);
+      window.removeEventListener('focus', handleVisibilityOrFocus);
+      document.removeEventListener('visibilitychange', handleVisibilityOrFocus);
+      if (masterAbortControllerRef.current) {
+        masterAbortControllerRef.current.abort();
+      }
+      if (abortControllerRef.current) {
+        abortControllerRef.current.abort();
+      }
+    };
+  }, [fetchMasterData, fetchScoresInBackground, selectedYear, selectedCourse]);
 
   // ============================================================================
   // 📌 ផ្នែកទី៣៖ ការគណនាចំនួនសិស្សតាមវេនសិក្សា និងមុខងារកែប្រែពិន្ទុ
@@ -1405,6 +1587,7 @@ const TeacherManageGrades = () => {
     if (!isCourseSelected) {
       return;
     }
+    dirtyStudentIdsRef.current.add(String(studentId));
 
     const maxAllowed = FIELD_MAX_WEIGHTS[field] || 100;
     let value = rawValue;
@@ -1455,11 +1638,13 @@ const TeacherManageGrades = () => {
     if (!isCourseSelected) {
       return;
     }
+    
     if (filteredScores.length === 0) return;
 
     const visibleIds = new Set(
       filteredScores.map((item) => String(item.student_id))
     );
+    visibleIds.forEach((id) => dirtyStudentIdsRef.current.add(id));
 
     setStudentScores((prev) => {
       const updatedList = prev.map((item) => {
@@ -1530,8 +1715,10 @@ const TeacherManageGrades = () => {
 
       await api.post('/teacher/scores', payload);
 
+      dirtyStudentIdsRef.current.delete(String(item.student_id));
       const cid = String(selectedCourse);
       GRADES_MEM_CACHE.scoresByCourse[cid] = studentScores;
+      GRADES_MEM_CACHE.lastSyncedScoresAt[cid] = Date.now();
       persistCourseScoresSafely(currentTeacherId, cid, studentScores);
 
       const passResultKm =
@@ -1583,8 +1770,12 @@ const TeacherManageGrades = () => {
 
       await api.put('/teacher/scores', { scores: scoresPayload });
 
+      filteredScores.forEach((item) => {
+        dirtyStudentIdsRef.current.delete(String(item.student_id));
+      });
       const cid = String(selectedCourse);
       GRADES_MEM_CACHE.scoresByCourse[cid] = studentScores;
+      GRADES_MEM_CACHE.lastSyncedScoresAt[cid] = Date.now();
       persistCourseScoresSafely(currentTeacherId, cid, studentScores);
 
       pushLocalNotification({

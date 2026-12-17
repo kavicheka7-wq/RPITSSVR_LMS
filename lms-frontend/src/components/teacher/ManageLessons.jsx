@@ -323,6 +323,7 @@ export default function ManageLessons() {
   const location = useLocation();
   const [searchParams] = useSearchParams();
   const abortControllerRef = useRef(null);
+  const isBusyRef = useRef(false);
 
   const initialRouteCourseId =
     searchParams.get('course_id') || location.state?.courseId || '';
@@ -459,6 +460,24 @@ export default function ManageLessons() {
   const [selectedFiles, setSelectedFiles] = useState([]);
   const [youtubeVideo, setYoutubeVideo] = useState({ title: '', url: '' });
 
+  useEffect(() => {
+    isBusyRef.current = Boolean(
+      showAddModal ||
+        showDeleteModal ||
+        deleteMediaTarget ||
+        isSubmitting ||
+        uploadingFileId ||
+        uploadingVideoId
+    );
+  }, [
+    showAddModal,
+    showDeleteModal,
+    deleteMediaTarget,
+    isSubmitting,
+    uploadingFileId,
+    uploadingVideoId,
+  ]);
+
   // ✅ សម្អាតប្រអប់វាយចំណងជើងវីដេអូរាល់ពេលប្ដូរកាតមេរៀនដែលបើក
   const handleToggleExpandLesson = useCallback((lessonId) => {
     setExpandedLesson((prev) => {
@@ -486,102 +505,132 @@ export default function ManageLessons() {
   }, [initialRouteCourseId, allStudents, courseMap]);
 
   // ============================================================================
-  // 📌 ផ្នែកទី២៖ ទាញយកទិន្នន័យដោយឯករាជ្យមិនរង់ចាំគ្នា (Non-Blocking 0ms Sync)
+  // 📌 ផ្នែកទី២៖ ទាញយកទិន្នន័យដោយឯករាជ្យ + Auto-Sync (10s) & Tab Focus (2s)
   // ============================================================================
-  useEffect(() => {
-    let isMounted = true;
+  const fetchAllLessonsData = useCallback(
+    async (forceRefresh = false) => {
+      if (isBusyRef.current) return;
 
-    const cachedLsn = readStorageJson(getLessonsCacheKey(currentTeacherId), null);
-    const cachedCrs = readStorageJson(getCoursesCacheKey(currentTeacherId), null);
-    const cachedStd = readStorageJson(getStudentsCacheKey(currentTeacherId), null);
-    const cachedMap = readStorageJson(getCourseMapCacheKey(currentTeacherId), null);
+      if (!forceRefresh) {
+        const cachedLsn = readStorageJson(getLessonsCacheKey(currentTeacherId), null);
+        const cachedCrs = readStorageJson(getCoursesCacheKey(currentTeacherId), null);
+        const cachedStd = readStorageJson(getStudentsCacheKey(currentTeacherId), null);
+        const cachedMap = readStorageJson(getCourseMapCacheKey(currentTeacherId), null);
 
-    if (Array.isArray(cachedLsn) && cachedLsn.length > 0) {
-      setLessons(cachedLsn);
-      LESSONS_MEM_CACHE.lessons = cachedLsn;
-    }
-    if (Array.isArray(cachedCrs) && cachedCrs.length > 0) {
-      setCourses(cachedCrs);
-      LESSONS_MEM_CACHE.courses = cachedCrs;
-    }
-    if (Array.isArray(cachedStd) && cachedStd.length > 0) {
-      setAllStudents(cachedStd);
-      LESSONS_MEM_CACHE.allStudents = cachedStd;
-    }
-    if (cachedMap && Object.keys(cachedMap).length > 0) {
-      setCourseMap(cachedMap);
-      LESSONS_MEM_CACHE.courseMap = cachedMap;
-    }
+        if (Array.isArray(cachedLsn) && cachedLsn.length > 0) {
+          setLessons(cachedLsn);
+          LESSONS_MEM_CACHE.lessons = cachedLsn;
+        }
+        if (Array.isArray(cachedCrs) && cachedCrs.length > 0) {
+          setCourses(cachedCrs);
+          LESSONS_MEM_CACHE.courses = cachedCrs;
+        }
+        if (Array.isArray(cachedStd) && cachedStd.length > 0) {
+          setAllStudents(cachedStd);
+          LESSONS_MEM_CACHE.allStudents = cachedStd;
+        }
+        if (cachedMap && Object.keys(cachedMap).length > 0) {
+          setCourseMap(cachedMap);
+          LESSONS_MEM_CACHE.courseMap = cachedMap;
+        }
+      }
 
-    const now = Date.now();
-    if (
-      LESSONS_MEM_CACHE.uid === currentTeacherId &&
-      Array.isArray(LESSONS_MEM_CACHE.lessons) &&
-      LESSONS_MEM_CACHE.lessons.length > 0 &&
-      Array.isArray(LESSONS_MEM_CACHE.courses) &&
-      LESSONS_MEM_CACHE.courses.length > 0 &&
-      now - LESSONS_MEM_CACHE.lastSyncedAt < 25000
-    ) {
-      return;
-    }
+      const now = Date.now();
+      if (
+        !forceRefresh &&
+        LESSONS_MEM_CACHE.uid === currentTeacherId &&
+        Array.isArray(LESSONS_MEM_CACHE.lessons) &&
+        LESSONS_MEM_CACHE.lessons.length > 0 &&
+        Array.isArray(LESSONS_MEM_CACHE.courses) &&
+        LESSONS_MEM_CACHE.courses.length > 0 &&
+        now - LESSONS_MEM_CACHE.lastSyncedAt < 2000
+      ) {
+        return;
+      }
 
-    if (abortControllerRef.current) {
-      abortControllerRef.current.abort();
-    }
-    const controller = new AbortController();
-    abortControllerRef.current = controller;
+      if (abortControllerRef.current) {
+        abortControllerRef.current.abort();
+      }
+      const controller = new AbortController();
+      abortControllerRef.current = controller;
 
-    // ១. ទាញមេរៀនមុនគេ (ការពារកុំឱ្យយកបញ្ជីទទេពេលមាន Error ទៅលុបជាន់លើ Cache ចាស់)
-    api
-      .get('/teacher/lessons', { signal: controller.signal })
-      .then((lsnRes) => {
-        if (!isMounted || lsnRes.data?.error_debug) return;
-        const rawLsn = lsnRes.data?.data ?? lsnRes.data ?? [];
-        const listLsn = Array.isArray(rawLsn)
-          ? rawLsn
-          : Array.isArray(rawLsn?.data)
-          ? rawLsn.data
-          : [];
-        setLessons(listLsn);
-        LESSONS_MEM_CACHE.lessons = listLsn;
-        if (listLsn.length > 0) {
+      // ១. ទាញមេរៀន និងឆែកទិន្នន័យថ្មីមុន Update
+      api
+        .get('/teacher/lessons', { signal: controller.signal })
+        .then((lsnRes) => {
+          if (
+            controller.signal.aborted ||
+            isBusyRef.current ||
+            lsnRes.data?.error_debug
+          ) {
+            return;
+          }
+          const rawLsn = lsnRes.data?.data ?? lsnRes.data ?? [];
+          const listLsn = Array.isArray(rawLsn)
+            ? rawLsn
+            : Array.isArray(rawLsn?.data)
+            ? rawLsn.data
+            : [];
+          const slimLsn = stripHeavyDataFromLessons(listLsn);
+
+          const hasChanged =
+            JSON.stringify(LESSONS_MEM_CACHE.lessons) !== JSON.stringify(slimLsn);
+
+          LESSONS_MEM_CACHE.uid = currentTeacherId;
           LESSONS_MEM_CACHE.lastSyncedAt = Date.now();
-        }
-        safeSaveLessonsCache(currentTeacherId, listLsn);
-      })
-      .catch((err) => {
-        if (err.name === 'CanceledError' || err.code === 'ERR_CANCELED') return;
-        console.error('Error fetching lessons:', err);
-      });
 
-    // ២. ទាញមុខវិជ្ជានៅផ្ទៃខាងក្រោយដោយឯករាជ្យ
-    api
-      .get('/teacher/courses', { signal: controller.signal })
-      .then((crsRes) => {
-        if (!isMounted || crsRes.data?.error_debug) return;
-        const rawCrs = crsRes.data?.data ?? crsRes.data ?? [];
-        const validCourses = Array.isArray(rawCrs)
-          ? rawCrs
-          : Array.isArray(rawCrs?.data)
-          ? rawCrs.data
-          : [];
-        if (validCourses.length > 0 || !LESSONS_MEM_CACHE.courses?.length) {
-          setCourses(validCourses);
-          LESSONS_MEM_CACHE.courses = validCourses;
-          safeSaveCoursesCache(currentTeacherId, validCourses);
-        }
-      })
-      .catch(() => {});
+          if (hasChanged) {
+            setLessons(slimLsn);
+            LESSONS_MEM_CACHE.lessons = slimLsn;
+            safeSaveLessonsCache(currentTeacherId, slimLsn);
+          }
+        })
+        .catch((err) => {
+          if (err.name === 'CanceledError' || err.code === 'ERR_CANCELED') return;
+          console.error('Error fetching lessons:', err);
+        });
 
-    // ៣. ទាញបញ្ជីសិស្សនៅផ្ទៃខាងក្រោយដោយឯករាជ្យ
-    if (
-      !Array.isArray(LESSONS_MEM_CACHE.allStudents) ||
-      LESSONS_MEM_CACHE.allStudents.length === 0
-    ) {
+      // ២. ទាញមុខវិជ្ជា និងឆែកទិន្នន័យថ្មីមុន Update
+      api
+        .get('/teacher/courses', { signal: controller.signal })
+        .then((crsRes) => {
+          if (
+            controller.signal.aborted ||
+            isBusyRef.current ||
+            crsRes.data?.error_debug
+          ) {
+            return;
+          }
+          const rawCrs = crsRes.data?.data ?? crsRes.data ?? [];
+          const validCourses = Array.isArray(rawCrs)
+            ? rawCrs
+            : Array.isArray(rawCrs?.data)
+            ? rawCrs.data
+            : [];
+
+          const hasChanged =
+            JSON.stringify(LESSONS_MEM_CACHE.courses) !==
+            JSON.stringify(validCourses);
+
+          if (hasChanged) {
+            setCourses(validCourses);
+            LESSONS_MEM_CACHE.courses = validCourses;
+            safeSaveCoursesCache(currentTeacherId, validCourses);
+          }
+        })
+        .catch(() => {});
+
+      // ៣. ទាញបញ្ជីសិស្ស និង courseMap (សម្រាប់កំណត់ឆ្នាំសិក្សានៃមុខវិជ្ជាឱ្យទាន់សម័យ)
       api
         .get('/teacher/students', { signal: controller.signal })
         .then((stdRes) => {
-          if (!isMounted || stdRes.data?.error_debug) return;
+          if (
+            controller.signal.aborted ||
+            isBusyRef.current ||
+            stdRes.data?.error_debug
+          ) {
+            return;
+          }
           const rawStd = stdRes.data?.data ?? stdRes.data ?? [];
           const listStd = Array.isArray(rawStd)
             ? rawStd
@@ -589,36 +638,72 @@ export default function ManageLessons() {
             ? rawStd.data
             : [];
           const validStudents = stripHeavyDataFromStudents(listStd);
-          if (validStudents.length > 0 || !LESSONS_MEM_CACHE.allStudents?.length) {
+
+          const studentsChanged =
+            JSON.stringify(LESSONS_MEM_CACHE.allStudents) !==
+            JSON.stringify(validStudents);
+
+          if (studentsChanged) {
             setAllStudents(validStudents);
             LESSONS_MEM_CACHE.allStudents = validStudents;
             safeSaveStudentsCache(currentTeacherId, validStudents);
           }
 
           if (stdRes.data?.course_students_map) {
-            setCourseMap(stdRes.data.course_students_map);
-            LESSONS_MEM_CACHE.courseMap = stdRes.data.course_students_map;
-            runWhenIdle(() => {
-              try {
-                const mapStr = JSON.stringify(stdRes.data.course_students_map);
-                localStorage.setItem(getCourseMapCacheKey(currentTeacherId), mapStr);
-                localStorage.setItem(CACHE_KEY_SHARED_MAP, mapStr);
-              } catch (e) {}
-            });
+            const newMapStr = JSON.stringify(stdRes.data.course_students_map);
+            if (JSON.stringify(LESSONS_MEM_CACHE.courseMap) !== newMapStr) {
+              setCourseMap(stdRes.data.course_students_map);
+              LESSONS_MEM_CACHE.courseMap = stdRes.data.course_students_map;
+              runWhenIdle(() => {
+                try {
+                  localStorage.setItem(
+                    getCourseMapCacheKey(currentTeacherId),
+                    newMapStr
+                  );
+                  localStorage.setItem(CACHE_KEY_SHARED_MAP, newMapStr);
+                } catch (e) {}
+              });
+            }
           }
         })
         .catch(() => {});
-    }
+    },
+    [currentTeacherId]
+  );
+
+  useEffect(() => {
+    fetchAllLessonsData(false);
+
+    const handleVisibilityOrFocus = () => {
+      if (
+        document.visibilityState === 'visible' &&
+        !isBusyRef.current &&
+        Date.now() - LESSONS_MEM_CACHE.lastSyncedAt > 2000
+      ) {
+        fetchAllLessonsData(true);
+      }
+    };
+
+    const syncInterval = setInterval(() => {
+      if (document.visibilityState === 'visible' && !isBusyRef.current) {
+        fetchAllLessonsData(true);
+      }
+    }, 10000);
+
+    window.addEventListener('focus', handleVisibilityOrFocus);
+    document.addEventListener('visibilitychange', handleVisibilityOrFocus);
 
     return () => {
-      isMounted = false;
+      clearInterval(syncInterval);
+      window.removeEventListener('focus', handleVisibilityOrFocus);
+      document.removeEventListener('visibilitychange', handleVisibilityOrFocus);
       if (abortControllerRef.current) {
         abortControllerRef.current.abort();
       }
     };
-  }, [currentTeacherId]);
+  }, [fetchAllLessonsData]);
 
-  const fetchLessons = async () => {
+  const fetchLessons = useCallback(async () => {
     try {
       const response = await api.get('/teacher/lessons');
       if (response.data?.error_debug) return;
@@ -628,16 +713,22 @@ export default function ManageLessons() {
         : Array.isArray(rawData?.data)
         ? rawData.data
         : [];
-      setLessons(lessonsData);
-      LESSONS_MEM_CACHE.lessons = lessonsData;
-      if (lessonsData.length > 0) {
-        LESSONS_MEM_CACHE.lastSyncedAt = Date.now();
+      const slimLsn = stripHeavyDataFromLessons(lessonsData);
+      const hasChanged =
+        JSON.stringify(LESSONS_MEM_CACHE.lessons) !== JSON.stringify(slimLsn);
+
+      LESSONS_MEM_CACHE.uid = currentTeacherId;
+      LESSONS_MEM_CACHE.lastSyncedAt = Date.now();
+
+      if (hasChanged) {
+        setLessons(slimLsn);
+        LESSONS_MEM_CACHE.lessons = slimLsn;
+        safeSaveLessonsCache(currentTeacherId, slimLsn);
       }
-      safeSaveLessonsCache(currentTeacherId, lessonsData);
     } catch (error) {
       console.error('Error fetching lessons:', error);
     }
-  };
+  }, [currentTeacherId]);
 
   // ============================================================================
   // 📌 ផ្នែកទី៣៖ ការគណនាឆ្នាំសិក្សារបស់មុខវិជ្ជានីមួយៗ និងកាតឆ្នាំទាំង ៥ (កំណត់ឆ្នាំតែមួយគត់)

@@ -125,7 +125,7 @@ class TeacherController extends Controller
         $userId = auth()->id() ?? 0;
         $cacheKey = "teacher_dashboard_v2_{$userId}";
 
-        $payload = Cache::remember($cacheKey, 60, function () {
+        $payload = Cache::remember($cacheKey, 5, function () {
             $teacherIds = $this->getTeacherCourseIds();
 
             $courses = Course::whereIn('teacher_id', $teacherIds)

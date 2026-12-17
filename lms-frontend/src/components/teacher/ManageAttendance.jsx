@@ -593,6 +593,8 @@ const ManageAttendance = () => {
   const location = useLocation();
   const [searchParams] = useSearchParams();
   const courseSelectRef = useRef(null);
+  const abortControllerRef = useRef(null);
+  const hasUnsavedChangesRef = useRef(false);
   const [failedAvatars, setFailedAvatars] = useState({});
 
   const initialRouteCourseId =
@@ -891,120 +893,218 @@ const ManageAttendance = () => {
     } catch {}
   };
 
+ // ============================================================================
+  // 📌 ផ្នែកទី២៖ ទាញយកទិន្នន័យដោយឯករាជ្យ + Auto-Sync (10s) & Tab Focus (2s)
   // ============================================================================
-  // 📌 ផ្នែកទី២៖ ទាញយកទិន្នន័យដោយឯករាជ្យមិនរង់ចាំគ្នា (Non-Blocking 0ms Sync)
-  // ============================================================================
-  useEffect(() => {
-    let isMounted = true;
+  const buildStudentsSig = useCallback((list) => {
+    return (Array.isArray(list) ? list : [])
+      .map((s) =>
+        [
+          s.id,
+          s.student_code,
+          s.first_name,
+          s.last_name,
+          s.gender,
+          s.batch_year,
+          s.study_shift,
+          extractStudentCourseIds(s).join(','),
+          s.is_enrolled_with_teacher,
+          typeof s.profile_image === 'string'
+            ? `${s.profile_image.length}:${s.profile_image.slice(0, 40)}`
+            : '',
+        ].join(':')
+      )
+      .join('|');
+  }, []);
 
-    const cachedStd = readStorageJson(
-      getStudentsCacheKey(currentTeacherId),
-      null
-    );
-    const cachedCrs = readStorageJson(
-      getCoursesCacheKey(currentTeacherId),
-      null
-    );
-    const cachedMap = readStorageJson(
-      getCourseMapCacheKey(currentTeacherId),
-      null
-    );
-    const cachedHist = readStorageJson(
-      getAttHistoryMapKey(currentTeacherId),
-      null
-    );
+  const fetchStudentsAndCourses = useCallback(
+    async (forceRefresh = false) => {
+      if (hasUnsavedChangesRef.current || isSubmitting) return;
 
-    if (Array.isArray(cachedStd)) {
-      const hydrated = hydrateStudentsWithAvatars(cachedStd);
-      setAllStudents(hydrated);
-      ATTENDANCE_MEM_CACHE.allStudents = hydrated;
-    }
-    if (Array.isArray(cachedCrs)) {
-      setCourses(cachedCrs);
-      ATTENDANCE_MEM_CACHE.courses = cachedCrs;
-    }
-    if (cachedMap) {
-      setCourseMap(cachedMap);
-      ATTENDANCE_MEM_CACHE.courseMap = cachedMap;
-    }
-    if (cachedHist) {
-      setHistoryByCourse(cachedHist);
-      ATTENDANCE_MEM_CACHE.historyByCourse = cachedHist;
-    }
+      if (!forceRefresh) {
+        const cachedStd = readStorageJson(
+          getStudentsCacheKey(currentTeacherId),
+          null
+        );
+        const cachedCrs = readStorageJson(
+          getCoursesCacheKey(currentTeacherId),
+          null
+        );
+        const cachedMap = readStorageJson(
+          getCourseMapCacheKey(currentTeacherId),
+          null
+        );
+        const cachedHist = readStorageJson(
+          getAttHistoryMapKey(currentTeacherId),
+          null
+        );
 
-    const now = Date.now();
-    if (
-      ATTENDANCE_MEM_CACHE.uid === currentTeacherId &&
-      Array.isArray(ATTENDANCE_MEM_CACHE.allStudents) &&
-      ATTENDANCE_MEM_CACHE.allStudents.length > 0 &&
-      Array.isArray(ATTENDANCE_MEM_CACHE.courses) &&
-      now - ATTENDANCE_MEM_CACHE.lastSyncedStudentsAt < 30000
-    ) {
-      return;
-    }
-
-    // ១. ទាញបញ្ជីសិស្សមុនគេ និងបង្រួមរូបភាពសិស្សទុកក្នុង Avatar Dictionary
-    api
-      .get('/teacher/students')
-      .then((stdRes) => {
-        if (!isMounted) return;
-        const latestStudents = getArrayData(stdRes.data);
-
-        persistStudentsAndAvatarsSafely(currentTeacherId, latestStudents);
-
-        const hydrated = hydrateStudentsWithAvatars(latestStudents);
-        setAllStudents(hydrated);
-        ATTENDANCE_MEM_CACHE.allStudents = hydrated;
-        ATTENDANCE_MEM_CACHE.lastSyncedStudentsAt = Date.now();
-
-        if (stdRes.data?.course_students_map) {
-          const latestMap = stdRes.data.course_students_map;
-          setCourseMap(latestMap);
-          ATTENDANCE_MEM_CACHE.courseMap = latestMap;
-          runWhenIdle(() => {
-            try {
-              const mapStr = JSON.stringify(latestMap);
-              sessionStorage.setItem(
-                getCourseMapCacheKey(currentTeacherId),
-                mapStr
-              );
-              localStorage.setItem(
-                getCourseMapCacheKey(currentTeacherId),
-                mapStr
-              );
-              localStorage.setItem(CACHE_KEY_SHARED_MAP, mapStr);
-            } catch {}
-          });
+        if (Array.isArray(cachedStd)) {
+          const hydrated = hydrateStudentsWithAvatars(cachedStd);
+          setAllStudents(hydrated);
+          ATTENDANCE_MEM_CACHE.allStudents = hydrated;
         }
-      })
-      .catch(() => {});
+        if (Array.isArray(cachedCrs)) {
+          setCourses(cachedCrs);
+          ATTENDANCE_MEM_CACHE.courses = cachedCrs;
+        }
+        if (cachedMap) {
+          setCourseMap(cachedMap);
+          ATTENDANCE_MEM_CACHE.courseMap = cachedMap;
+        }
+        if (cachedHist) {
+          setHistoryByCourse(cachedHist);
+          ATTENDANCE_MEM_CACHE.historyByCourse = cachedHist;
+        }
+      }
 
-    // ២. ទាញមុខវិជ្ជានៅផ្ទៃខាងក្រោយដោយឯករាជ្យ
-    api
-      .get('/teacher/courses')
-      .then((crsRes) => {
-        if (!isMounted) return;
-        const latestCourses = getArrayData(crsRes.data);
-        setCourses(latestCourses);
-        ATTENDANCE_MEM_CACHE.courses = latestCourses;
-        runWhenIdle(() => {
-          try {
-            const crsStr = JSON.stringify(latestCourses);
-            sessionStorage.setItem(getCoursesCacheKey(currentTeacherId), crsStr);
-            localStorage.setItem(getCoursesCacheKey(currentTeacherId), crsStr);
-            localStorage.setItem(CACHE_KEY_SHARED_COURSES, crsStr);
-          } catch {}
-        });
-      })
-      .catch(() => {});
+      const now = Date.now();
+      if (
+        !forceRefresh &&
+        ATTENDANCE_MEM_CACHE.uid === currentTeacherId &&
+        Array.isArray(ATTENDANCE_MEM_CACHE.allStudents) &&
+        ATTENDANCE_MEM_CACHE.allStudents.length > 0 &&
+        Array.isArray(ATTENDANCE_MEM_CACHE.courses) &&
+        now - ATTENDANCE_MEM_CACHE.lastSyncedStudentsAt < 2000
+      ) {
+        return;
+      }
+
+      if (abortControllerRef.current) {
+        abortControllerRef.current.abort();
+      }
+      const controller = new AbortController();
+      abortControllerRef.current = controller;
+
+      // ១. ទាញបញ្ជីសិស្ស និងផ្ទៀងផ្ទាត់ទិន្នន័យថ្មីមុននឹង Update
+      api
+        .get('/teacher/students', { signal: controller.signal })
+        .then((stdRes) => {
+          const rawStd = stdRes.data?.data ?? stdRes.data ?? [];
+          const latestStudents = Array.isArray(rawStd)
+            ? rawStd
+            : Array.isArray(rawStd?.data)
+            ? rawStd.data
+            : [];
+
+          const hydrated = hydrateStudentsWithAvatars(latestStudents);
+          const studentsChanged =
+            buildStudentsSig(ATTENDANCE_MEM_CACHE.allStudents) !==
+            buildStudentsSig(hydrated);
+
+          ATTENDANCE_MEM_CACHE.uid = currentTeacherId;
+          ATTENDANCE_MEM_CACHE.lastSyncedStudentsAt = Date.now();
+
+          if (studentsChanged) {
+            persistStudentsAndAvatarsSafely(currentTeacherId, latestStudents);
+            setAllStudents(hydrated);
+            ATTENDANCE_MEM_CACHE.allStudents = hydrated;
+          }
+
+          if (stdRes.data?.course_students_map) {
+            const latestMap = stdRes.data.course_students_map;
+            const newMapStr = JSON.stringify(latestMap);
+            if (JSON.stringify(ATTENDANCE_MEM_CACHE.courseMap) !== newMapStr) {
+              setCourseMap(latestMap);
+              ATTENDANCE_MEM_CACHE.courseMap = latestMap;
+              runWhenIdle(() => {
+                try {
+                  sessionStorage.setItem(
+                    getCourseMapCacheKey(currentTeacherId),
+                    newMapStr
+                  );
+                  localStorage.setItem(
+                    getCourseMapCacheKey(currentTeacherId),
+                    newMapStr
+                  );
+                  localStorage.setItem(CACHE_KEY_SHARED_MAP, newMapStr);
+                } catch {}
+              });
+            }
+          }
+        })
+        .catch(() => {});
+
+      // ២. ទាញមុខវិជ្ជា និងផ្ទៀងផ្ទាត់ទិន្នន័យថ្មីមុននឹង Update
+      api
+        .get('/teacher/courses', { signal: controller.signal })
+        .then((crsRes) => {
+          const rawCrs = crsRes.data?.data ?? crsRes.data ?? [];
+          const latestCourses = Array.isArray(rawCrs)
+            ? rawCrs
+            : Array.isArray(rawCrs?.data)
+            ? rawCrs.data
+            : [];
+
+          const newCrsStr = JSON.stringify(latestCourses);
+          if (JSON.stringify(ATTENDANCE_MEM_CACHE.courses) !== newCrsStr) {
+            setCourses(latestCourses);
+            ATTENDANCE_MEM_CACHE.courses = latestCourses;
+            runWhenIdle(() => {
+              try {
+                sessionStorage.setItem(
+                  getCoursesCacheKey(currentTeacherId),
+                  newCrsStr
+                );
+                localStorage.setItem(
+                  getCoursesCacheKey(currentTeacherId),
+                  newCrsStr
+                );
+                localStorage.setItem(CACHE_KEY_SHARED_COURSES, newCrsStr);
+              } catch {}
+            });
+          }
+        })
+        .catch(() => {});
+    },
+    [currentTeacherId, isSubmitting, buildStudentsSig]
+  );
+
+  useEffect(() => {
+    fetchStudentsAndCourses(false);
+
+    const handleVisibilityOrFocus = () => {
+      if (
+        document.visibilityState === 'visible' &&
+        !hasUnsavedChangesRef.current &&
+        !isSubmitting &&
+        Date.now() - ATTENDANCE_MEM_CACHE.lastSyncedStudentsAt > 2000
+      ) {
+        fetchStudentsAndCourses(true);
+      }
+    };
+
+    const syncInterval = setInterval(() => {
+      if (
+        document.visibilityState === 'visible' &&
+        !hasUnsavedChangesRef.current &&
+        !isSubmitting
+      ) {
+        fetchStudentsAndCourses(true);
+      }
+    }, 10000);
+
+    window.addEventListener('focus', handleVisibilityOrFocus);
+    document.addEventListener('visibilitychange', handleVisibilityOrFocus);
 
     return () => {
-      isMounted = false;
+      clearInterval(syncInterval);
+      window.removeEventListener('focus', handleVisibilityOrFocus);
+      document.removeEventListener('visibilitychange', handleVisibilityOrFocus);
+      if (abortControllerRef.current) {
+        abortControllerRef.current.abort();
+      }
     };
-  }, [currentTeacherId]);
+  }, [fetchStudentsAndCourses, isSubmitting]);
 
-  // រាល់ពេលគ្រូចុចកាតឆ្នាំសិក្សា ជ្រើសរើសមុខវិជ្ជា ឬប្តូរថ្ងៃខែ -> គណនាបញ្ជីសិស្សចេញពី RAM ភ្លាមៗក្នុង 0 វិនាទី!
+  // ✅ រាល់ពេលប្ដូរឆ្នាំសិក្សា មុខវិជ្ជា ឬថ្ងៃខែ ឱ្យ Reset ស្ថានភាពកែប្រែមិនទាន់រក្សាទុក
   useEffect(() => {
+    hasUnsavedChangesRef.current = false;
+  }, [selectedYear, selectedCourse, attendanceDate]);
+
+  // ✅ គណនាបញ្ជីសិស្សចេញពី RAM (មិនជាន់លុបវត្តមានដែលគ្រូកំពុងចុចធីកមិនទាន់ Save ឡើយ)
+  useEffect(() => {
+    if (hasUnsavedChangesRef.current) return;
     const instantList = buildCourseStudentListSync(
       selectedYear,
       selectedCourse,
@@ -1023,7 +1123,7 @@ const ManageAttendance = () => {
     historyByCourse,
   ]);
 
-  // ទាញប្រវត្តិវត្តមាននៃមុខវិជ្ជាពី Backend នៅផ្ទៃខាងក្រោយដោយស្ងាត់ៗ
+  // ✅ ទាញប្រវត្តិវត្តមាននៃមុខវិជ្ជា (Cache 2s + ឆែកទិន្នន័យថ្មីមុន Update)
   useEffect(() => {
     if (selectedYear === 'all' || !selectedCourse) return;
     const cid = String(selectedCourse);
@@ -1032,7 +1132,7 @@ const ManageAttendance = () => {
 
     if (
       ATTENDANCE_MEM_CACHE.historyByCourse[cid] &&
-      now - lastHistSync < 30000
+      now - lastHistSync < 2000
     ) {
       return;
     }
@@ -1044,21 +1144,28 @@ const ManageAttendance = () => {
         if (!isMounted) return;
         const rawRecords = getArrayData(res.data);
         const slimRecords = slimAttendanceRecords(rawRecords);
-        ATTENDANCE_MEM_CACHE.historyByCourse[cid] = slimRecords;
         ATTENDANCE_MEM_CACHE.lastSyncedHistoryAt[cid] = Date.now();
 
-        setHistoryByCourse((prev) => {
-          const next = { ...prev, [cid]: slimRecords };
-          runWhenIdle(() => {
-            try {
-              localStorage.setItem(
-                getAttHistoryMapKey(currentTeacherId),
-                JSON.stringify(next)
-              );
-            } catch {}
+        const oldHistStr = JSON.stringify(
+          ATTENDANCE_MEM_CACHE.historyByCourse[cid] || []
+        );
+        const newHistStr = JSON.stringify(slimRecords);
+
+        if (oldHistStr !== newHistStr) {
+          ATTENDANCE_MEM_CACHE.historyByCourse[cid] = slimRecords;
+          setHistoryByCourse((prev) => {
+            const next = { ...prev, [cid]: slimRecords };
+            runWhenIdle(() => {
+              try {
+                localStorage.setItem(
+                  getAttHistoryMapKey(currentTeacherId),
+                  JSON.stringify(next)
+                );
+              } catch {}
+            });
+            return next;
           });
-          return next;
-        });
+        }
       })
       .catch(() => {});
 
@@ -1139,6 +1246,7 @@ const ManageAttendance = () => {
   // ============================================================================
   const handleAttendanceChange = (studentId, status) => {
     if (!isCourseSelected) return;
+    hasUnsavedChangesRef.current = true;
     setStudents((prev) =>
       prev.map((student) =>
         student.id === studentId
@@ -1156,6 +1264,7 @@ const ManageAttendance = () => {
   };
 
   const handleLateTimeChange = (studentId, time) => {
+    hasUnsavedChangesRef.current = true;
     setStudents((prev) =>
       prev.map((student) =>
         student.id === studentId ? { ...student, late_time: time } : student
@@ -1166,6 +1275,7 @@ const ManageAttendance = () => {
   // ✅ ដាក់វត្តមានទាំងអស់ ចំពោះតែសិស្សក្នុងវេនសិក្សាដែលកំពុងជ្រើសរើសប៉ុណ្ណោះ
   const handleMarkAllPresent = () => {
     if (!isCourseSelected) return;
+    hasUnsavedChangesRef.current = true;
     const targetIds = new Set(studentsByShift.map((s) => s.id));
     setStudents((prev) =>
       prev.map((student) =>
@@ -1201,12 +1311,14 @@ const ManageAttendance = () => {
               : null,
         };
       });
-
+      
       await api.post('/teacher/attendance/bulk', {
         course_id: selectedCourse,
         attendance_date: attendanceDate,
         attendance: attendanceData,
       });
+      
+      hasUnsavedChangesRef.current = false;
 
       // ធ្វើបច្ចុប្បន្នភាព Cache ភ្លាមៗក្នុង RAM និង LocalStorage
       const cid = String(selectedCourse);

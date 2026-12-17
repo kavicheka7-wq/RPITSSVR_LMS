@@ -138,7 +138,7 @@ class TeacherCourseController extends Controller
             // ✅ ប្រើ Cache រយៈពេល ២០ វិនាទី ការពារករណីគណនីតែមួយ Login ២-៣ នាក់ព្រមគ្នា មិនឱ្យរត់ Query ជាន់គ្នាគាំង Server
             $cacheKey = 'teacher_courses_fast_v3_' . $user->id . '_' . md5($deptFilter . '|' . $searchFilter);
 
-            $payload = Cache::remember($cacheKey, 20, function () use ($user, $teacher, $teacherIds, $deptFilter, $searchFilter) {
+            $payload = Cache::remember($cacheKey, 5, function () use ($user, $teacher, $teacherIds, $deptFilter, $searchFilter) {
                 $query = Course::with(['department:id,department_name'])
                     ->withCount([
                         'enrollments as students_count',

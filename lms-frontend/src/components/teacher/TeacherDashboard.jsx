@@ -552,91 +552,169 @@ export default function TeacherDashboard() {
   }, []);
 
   // ============================================================================
-  // 📌 ផ្នែកទី២៖ ទាញយកទិន្នន័យ Dashboard ល្បឿនលឿន (30s Cache TTL)
+  // 📌 ផ្នែកទី២៖ ទាញយកទិន្នន័យ Dashboard + Auto-Sync (10s) & Tab Focus (2s)
   // ============================================================================
-  const fetchDashboardData = useCallback(async () => {
-    const now = Date.now();
-    const cachedStatsForUser =
-      TEACHER_DASH_MEM_CACHE.stats ||
-      readStorageJson(getStatsCacheKey(currentTeacherId), null);
-    const cachedActsForUser =
-      TEACHER_DASH_MEM_CACHE.activities ||
-      readStorageJson(getActivitiesCacheKey(currentTeacherId), []);
+  const fetchDashboardData = useCallback(
+    async (forceRefresh = false) => {
+      const now = Date.now();
+      const cachedStatsForUser =
+        TEACHER_DASH_MEM_CACHE.stats ||
+        readStorageJson(getStatsCacheKey(currentTeacherId), null);
+      const cachedActsForUser =
+        TEACHER_DASH_MEM_CACHE.activities ||
+        readStorageJson(getActivitiesCacheKey(currentTeacherId), []);
 
-    if (cachedStatsForUser && Object.keys(cachedStatsForUser).length > 0) {
-      setStats(cachedStatsForUser);
-      setRecentActivities(cachedActsForUser);
+      if (
+        !forceRefresh &&
+        cachedStatsForUser &&
+        Object.keys(cachedStatsForUser).length > 0
+      ) {
+        setStats(cachedStatsForUser);
+        setRecentActivities(cachedActsForUser);
 
-      if (now - TEACHER_DASH_MEM_CACHE.lastSyncedAt < 30000) {
+        if (now - TEACHER_DASH_MEM_CACHE.lastSyncedAt < 2000) {
+          prefetchAllTeacherPagesData(
+            currentTeacherId,
+            (count) => setDeptStudentCount(count),
+            (asgData) => setAssignmentsList(asgData),
+            (avMap) => setStudentAvatarsMap(avMap)
+          );
+          return;
+        }
+      }
+
+      if (abortControllerRef.current) {
+        abortControllerRef.current.abort();
+      }
+      const controller = new AbortController();
+      abortControllerRef.current = controller;
+
+      try {
+        const [dashRes, stdRes] = await Promise.allSettled([
+          api.get('/teacher/dashboard', { signal: controller.signal }),
+          api.get('/teacher/students', { signal: controller.signal }),
+        ]);
+
+        // ១. Update ទិន្នន័យ Dashboard តែនៅពេលមានការផ្លាស់ប្ដូរ (ការពារក្រាហ្វញាក់/ទាក់អេក្រង់)
+        if (dashRes.status === 'fulfilled') {
+          const resData = dashRes.value.data?.data || dashRes.value.data || {};
+          const newStats = resData?.stats || {};
+          const newActivities = Array.isArray(resData?.recent_activities)
+            ? resData.recent_activities
+            : [];
+
+          const statsChanged =
+            JSON.stringify(TEACHER_DASH_MEM_CACHE.stats) !==
+            JSON.stringify(newStats);
+          const actsChanged =
+            JSON.stringify(TEACHER_DASH_MEM_CACHE.activities) !==
+            JSON.stringify(newActivities);
+
+          TEACHER_DASH_MEM_CACHE.uid = currentTeacherId;
+          TEACHER_DASH_MEM_CACHE.lastSyncedAt = Date.now();
+
+          if (statsChanged) {
+            setStats(newStats);
+            TEACHER_DASH_MEM_CACHE.stats = newStats;
+            safeWriteTeacherCacheMulti(
+              [getStatsCacheKey(currentTeacherId), 'cached_teacher_dashboard_stats'],
+              newStats
+            );
+          }
+
+          if (actsChanged) {
+            setRecentActivities(newActivities);
+            TEACHER_DASH_MEM_CACHE.activities = newActivities;
+            safeWriteTeacherCacheMulti(
+              [
+                getActivitiesCacheKey(currentTeacherId),
+                'cached_teacher_dashboard_activities',
+              ],
+              newActivities
+            );
+          }
+        } else if (
+          dashRes.reason?.name !== 'CanceledError' &&
+          dashRes.reason?.code !== 'ERR_CANCELED'
+        ) {
+          console.error('Error fetching teacher dashboard data:', dashRes.reason);
+        }
+
+        // ២. Update ចំនួនសិស្សសរុប (deptStudentCount) ពេល Admin បន្ថែម ឬលុបសិស្ស
+        if (stdRes.status === 'fulfilled') {
+          const rawStd = stdRes.value.data?.data ?? stdRes.value.data ?? [];
+          const latestStudents = Array.isArray(rawStd)
+            ? rawStd
+            : Array.isArray(rawStd?.data)
+            ? rawStd.data
+            : [];
+
+          if (TEACHER_DASH_MEM_CACHE.deptStudentCount !== latestStudents.length) {
+            TEACHER_DASH_MEM_CACHE.deptStudentCount = latestStudents.length;
+            setDeptStudentCount(latestStudents.length);
+            cacheStudentAvatarsInBackground(latestStudents, (avMap) =>
+              setStudentAvatarsMap(avMap)
+            );
+            safeWriteTeacherCacheMulti(
+              [
+                `cached_teacher_students_list_v8_${currentTeacherId}`,
+                'cached_teacher_students_list_v6',
+              ],
+              latestStudents
+            );
+            if (stdRes.value.data?.course_students_map) {
+              safeWriteTeacherCacheMulti(
+                [
+                  `cached_teacher_course_map_v8_${currentTeacherId}`,
+                  'cached_teacher_course_map_v6',
+                ],
+                stdRes.value.data.course_students_map
+              );
+            }
+          }
+        }
+      } finally {
         prefetchAllTeacherPagesData(
           currentTeacherId,
           (count) => setDeptStudentCount(count),
           (asgData) => setAssignmentsList(asgData),
           (avMap) => setStudentAvatarsMap(avMap)
         );
-        return;
       }
-    }
-
-    if (abortControllerRef.current) {
-      abortControllerRef.current.abort();
-    }
-    const controller = new AbortController();
-    abortControllerRef.current = controller;
-
-    try {
-      const response = await api.get('/teacher/dashboard', {
-        signal: controller.signal,
-      });
-      const resData = response.data?.data || response.data || {};
-      const newStats = resData?.stats || {};
-      const newActivities = Array.isArray(resData?.recent_activities)
-        ? resData.recent_activities
-        : [];
-
-      setStats(newStats);
-      setRecentActivities(newActivities);
-
-      TEACHER_DASH_MEM_CACHE.uid = currentTeacherId;
-      TEACHER_DASH_MEM_CACHE.stats = newStats;
-      TEACHER_DASH_MEM_CACHE.activities = newActivities;
-      TEACHER_DASH_MEM_CACHE.lastSyncedAt = Date.now();
-
-      safeWriteTeacherCacheMulti(
-        [getStatsCacheKey(currentTeacherId), 'cached_teacher_dashboard_stats'],
-        newStats
-      );
-      safeWriteTeacherCacheMulti(
-        [
-          getActivitiesCacheKey(currentTeacherId),
-          'cached_teacher_dashboard_activities',
-        ],
-        newActivities
-      );
-    } catch (err) {
-      if (err.name === 'CanceledError' || err.code === 'ERR_CANCELED') {
-        return;
-      }
-      console.error('Error fetching teacher dashboard data:', err);
-    } finally {
-      prefetchAllTeacherPagesData(
-        currentTeacherId,
-        (count) => setDeptStudentCount(count),
-        (asgData) => setAssignmentsList(asgData),
-        (avMap) => setStudentAvatarsMap(avMap)
-      );
-    }
-  }, [currentTeacherId]);
+    },
+    [currentTeacherId]
+  );
 
   useEffect(() => {
-    fetchDashboardData();
+    fetchDashboardData(false);
+
+    const handleVisibilityOrFocus = () => {
+      if (
+        document.visibilityState === 'visible' &&
+        Date.now() - TEACHER_DASH_MEM_CACHE.lastSyncedAt > 2000
+      ) {
+        fetchDashboardData(true);
+      }
+    };
+
+    const syncInterval = setInterval(() => {
+      if (document.visibilityState === 'visible') {
+        fetchDashboardData(true);
+      }
+    }, 10000);
+
+    window.addEventListener('focus', handleVisibilityOrFocus);
+    document.addEventListener('visibilitychange', handleVisibilityOrFocus);
+
     return () => {
+      clearInterval(syncInterval);
+      window.removeEventListener('focus', handleVisibilityOrFocus);
+      document.removeEventListener('visibilitychange', handleVisibilityOrFocus);
       if (abortControllerRef.current) {
         abortControllerRef.current.abort();
       }
     };
   }, [fetchDashboardData]);
-
   // ============================================================================
   // 📌 ផ្នែកទី៣៖ គណនាទិន្នន័យក្រាហ្វបង្គោល
   // ============================================================================
