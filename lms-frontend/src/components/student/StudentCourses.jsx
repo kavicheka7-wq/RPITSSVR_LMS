@@ -486,7 +486,7 @@ const StudentCourses = () => {
 
         if (
           STUDENT_COURSES_MEM_CACHE.uid === currentStudentId &&
-          now - STUDENT_COURSES_MEM_CACHE.lastSyncedAt < 25000
+          now - STUDENT_COURSES_MEM_CACHE.lastSyncedAt < 2000
         ) {
           return;
         }
@@ -565,25 +565,34 @@ const StudentCourses = () => {
           per_page: perPage,
         };
 
+        const newStr = JSON.stringify(coursesData);
+        const hasChanged =
+          JSON.stringify(STUDENT_COURSES_MEM_CACHE.courses) !== newStr ||
+          page !== 1;
+
         if (page === 1) {
           STUDENT_COURSES_MEM_CACHE.uid = currentStudentId;
-          STUDENT_COURSES_MEM_CACHE.courses = coursesData;
-          STUDENT_COURSES_MEM_CACHE.meta = resolvedMeta;
           if (coursesData.length > 0) {
             STUDENT_COURSES_MEM_CACHE.lastSyncedAt = Date.now();
           }
+          if (hasChanged) {
+            STUDENT_COURSES_MEM_CACHE.courses = coursesData;
+            STUDENT_COURSES_MEM_CACHE.meta = resolvedMeta;
+            if (coursesData.length > 0) {
+              persistStudentCoursesFast(
+                currentStudentId,
+                coursesData,
+                resolvedMeta
+              );
+            }
+          }
         }
 
-        setCourses(coursesData);
-        setMeta(resolvedMeta);
-
-        if (page === 1 && coursesData.length > 0) {
-          persistStudentCoursesFast(
-            currentStudentId,
-            coursesData,
-            resolvedMeta
-          );
+        if (hasChanged) {
+          setCourses(coursesData);
+          setMeta(resolvedMeta);
         }
+        
       } catch (error) {
         if (error.name === 'CanceledError' || error.code === 'ERR_CANCELED') {
           return;
@@ -600,7 +609,7 @@ const StudentCourses = () => {
     const handleVisibilityOrFocus = () => {
       if (
         document.visibilityState === 'visible' &&
-        Date.now() - STUDENT_COURSES_MEM_CACHE.lastSyncedAt > 20000
+        Date.now() - STUDENT_COURSES_MEM_CACHE.lastSyncedAt > 2000
       ) {
         fetchCourses(true);
       }
@@ -610,7 +619,7 @@ const StudentCourses = () => {
       if (document.visibilityState === 'visible') {
         fetchCourses(true);
       }
-    }, 60000);
+    }, 10000);
 
     window.addEventListener('focus', handleVisibilityOrFocus);
     document.addEventListener('visibilitychange', handleVisibilityOrFocus);

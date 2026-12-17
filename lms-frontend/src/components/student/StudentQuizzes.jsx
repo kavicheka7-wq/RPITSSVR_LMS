@@ -656,7 +656,7 @@ const StudentQuizzes = () => {
         STUDENT_QUIZ_MEM_CACHE.uid === currentStudentId &&
         Array.isArray(STUDENT_QUIZ_MEM_CACHE.quizzes) &&
         STUDENT_QUIZ_MEM_CACHE.quizzes.length > 0 &&
-        now - STUDENT_QUIZ_MEM_CACHE.lastSyncedAt < 30000
+        now - STUDENT_QUIZ_MEM_CACHE.lastSyncedAt < 2000
       ) {
         return;
       }
@@ -697,17 +697,27 @@ const StudentQuizzes = () => {
             per_page: perPage,
           };
 
-        setQuizzes(list);
-        setMeta(metaData);
+        const newStr = JSON.stringify(list);
+        const hasChanged =
+          JSON.stringify(STUDENT_QUIZ_MEM_CACHE.quizzes) !== newStr ||
+          page !== 1 ||
+          selectedCourse !== 'all';
+
+        if (hasChanged) {
+          setQuizzes(list);
+          setMeta(metaData);
+        }
 
         if (page === 1 && selectedCourse === 'all') {
           STUDENT_QUIZ_MEM_CACHE.uid = currentStudentId;
-          STUDENT_QUIZ_MEM_CACHE.quizzes = list;
-          STUDENT_QUIZ_MEM_CACHE.meta = metaData;
           if (list.length > 0) {
             STUDENT_QUIZ_MEM_CACHE.lastSyncedAt = Date.now();
           }
-          persistStudentQuizzesFast(currentStudentId, list, metaData);
+          if (hasChanged) {
+            STUDENT_QUIZ_MEM_CACHE.quizzes = list;
+            STUDENT_QUIZ_MEM_CACHE.meta = metaData;
+            persistStudentQuizzesFast(currentStudentId, list, metaData);
+          }
         }
       } catch (error) {
         if (error.name === 'CanceledError' || error.code === 'ERR_CANCELED') {
@@ -731,7 +741,7 @@ const StudentQuizzes = () => {
         document.visibilityState === 'visible' &&
         !activeQuizAttempt &&
         !quizResult &&
-        Date.now() - STUDENT_QUIZ_MEM_CACHE.lastSyncedAt > 20000
+        Date.now() - STUDENT_QUIZ_MEM_CACHE.lastSyncedAt > 2000
       ) {
         fetchQuizzes(true);
       }
@@ -745,7 +755,7 @@ const StudentQuizzes = () => {
       ) {
         fetchQuizzes(true);
       }
-    }, 60000);
+    }, 10000);
 
     window.addEventListener('focus', handleVisibilityOrFocus);
     document.addEventListener('visibilitychange', handleVisibilityOrFocus);

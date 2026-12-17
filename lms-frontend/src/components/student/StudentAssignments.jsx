@@ -577,7 +577,7 @@ const StudentAssignments = () => {
         STUDENT_ASG_MEM_CACHE.uid === currentStudentId &&
         Array.isArray(STUDENT_ASG_MEM_CACHE.assignments) &&
         STUDENT_ASG_MEM_CACHE.assignments.length > 0 &&
-        now - STUDENT_ASG_MEM_CACHE.lastSyncedAt < 30000
+        now - STUDENT_ASG_MEM_CACHE.lastSyncedAt < 2000
       ) {
         return;
       }
@@ -618,17 +618,27 @@ const StudentAssignments = () => {
             per_page: perPage,
           };
 
-        setAssignments(list);
-        setMeta(metaData);
+       const newStr = JSON.stringify(list);
+        const hasChanged =
+          JSON.stringify(STUDENT_ASG_MEM_CACHE.assignments) !== newStr ||
+          page !== 1 ||
+          selectedCourse !== 'all';
+
+        if (hasChanged) {
+          setAssignments(list);
+          setMeta(metaData);
+        }
 
         if (page === 1 && selectedCourse === 'all') {
           STUDENT_ASG_MEM_CACHE.uid = currentStudentId;
-          STUDENT_ASG_MEM_CACHE.assignments = list;
-          STUDENT_ASG_MEM_CACHE.meta = metaData;
           if (list.length > 0) {
             STUDENT_ASG_MEM_CACHE.lastSyncedAt = Date.now();
           }
-          persistStudentAssignmentsFast(currentStudentId, list, metaData);
+          if (hasChanged) {
+            STUDENT_ASG_MEM_CACHE.assignments = list;
+            STUDENT_ASG_MEM_CACHE.meta = metaData;
+            persistStudentAssignmentsFast(currentStudentId, list, metaData);
+          }
         }
       } catch (error) {
         if (error.name === 'CanceledError' || error.code === 'ERR_CANCELED') {
@@ -647,11 +657,11 @@ const StudentAssignments = () => {
   useEffect(() => {
     fetchAssignments(false);
 
-    const handleVisibilityOrFocus = () => {
+   const handleVisibilityOrFocus = () => {
       if (
         document.visibilityState === 'visible' &&
         !submitModalOpen &&
-        Date.now() - STUDENT_ASG_MEM_CACHE.lastSyncedAt > 20000
+        Date.now() - STUDENT_ASG_MEM_CACHE.lastSyncedAt > 2000
       ) {
         fetchAssignments(true);
       }
@@ -661,7 +671,7 @@ const StudentAssignments = () => {
       if (document.visibilityState === 'visible' && !submitModalOpen) {
         fetchAssignments(true);
       }
-    }, 60000);
+    }, 10000);
 
     window.addEventListener('focus', handleVisibilityOrFocus);
     document.addEventListener('visibilitychange', handleVisibilityOrFocus);

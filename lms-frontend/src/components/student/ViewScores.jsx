@@ -616,7 +616,7 @@ const ViewScores = () => {
         STUDENT_SCORES_MEM_CACHE.uid === currentStudentId &&
         Array.isArray(STUDENT_SCORES_MEM_CACHE.grades) &&
         STUDENT_SCORES_MEM_CACHE.grades.length > 0 &&
-        now - STUDENT_SCORES_MEM_CACHE.lastSyncedAt < 30000
+        now - STUDENT_SCORES_MEM_CACHE.lastSyncedAt < 2000
       ) {
         return;
       }
@@ -680,14 +680,20 @@ const ViewScores = () => {
           return;
         }
 
+        const hasChanged =
+          JSON.stringify(STUDENT_SCORES_MEM_CACHE.grades) !==
+          JSON.stringify(validList);
+
         STUDENT_SCORES_MEM_CACHE.uid = currentStudentId;
-        STUDENT_SCORES_MEM_CACHE.grades = validList;
         if (validList.length > 0) {
           STUDENT_SCORES_MEM_CACHE.lastSyncedAt = Date.now();
         }
-        setGrades(validList);
 
-        persistStudentScoresFast(currentStudentId, validList);
+        if (hasChanged) {
+          STUDENT_SCORES_MEM_CACHE.grades = validList;
+          setGrades(validList);
+          persistStudentScoresFast(currentStudentId, validList);
+        }
       } catch (error) {
         if (error.name === 'CanceledError' || error.code === 'ERR_CANCELED') {
           return;
@@ -705,7 +711,7 @@ const ViewScores = () => {
     const handleVisibilityOrFocus = () => {
       if (
         document.visibilityState === 'visible' &&
-        Date.now() - STUDENT_SCORES_MEM_CACHE.lastSyncedAt > 20000
+        Date.now() - STUDENT_SCORES_MEM_CACHE.lastSyncedAt > 2000
       ) {
         fetchScores(true);
       }
@@ -715,7 +721,7 @@ const ViewScores = () => {
       if (document.visibilityState === 'visible') {
         fetchScores(true);
       }
-    }, 60000);
+    }, 10000);
 
     window.addEventListener('focus', handleVisibilityOrFocus);
     document.addEventListener('visibilitychange', handleVisibilityOrFocus);
