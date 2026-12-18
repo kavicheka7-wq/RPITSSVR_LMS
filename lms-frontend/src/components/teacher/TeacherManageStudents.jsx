@@ -214,6 +214,15 @@ const persistStudentsAndAvatarsSafely = (uid, studentsList) => {
   });
 };
 
+// ✅ អនុគមន៍បិទបាំងផ្នែកកណ្ដាលនៃអ៊ីមែល (ឧ. "classit830@gmail.com" -> "cla*****30@gmail.com")
+const maskEmailAddress = (email) => {
+  if (!email || typeof email !== 'string' || !email.includes('@')) return email || '';
+  const [localPart, domain] = email.split('@');
+  if (localPart.length <= 2) return `${localPart[0] || '*'}***@${domain}`;
+  if (localPart.length <= 4) return `${localPart.slice(0, 2)}***@${domain}`;
+  return `${localPart.slice(0, 3)}*****${localPart.slice(-2)}@${domain}`;
+};
+
 // ✅ អនុគមន៍ចាប់យកអត្តសញ្ញាណគ្រូឱ្យជាក់លាក់តាំងពីវិនាទីដំបូង (គាំទ្រទាំង sessionStorage និង localStorage)
 const resolveTeacherUid = (contextUser, contextTeacher) => {
   const target = contextUser || contextTeacher;
@@ -1159,7 +1168,7 @@ const TeacherManageStudents = () => {
         'នាមខ្លួន': student.first_name || '',
         'នាមត្រកូល': student.last_name || '',
         'ភេទ': getGenderLabel(student.gender),
-        'អ៊ីមែល': student.email || '',
+        'អ៊ីមែល': maskEmailAddress(student.email || ''),
         'លេខទូរស័ព្ទ': student.phone || '',
         'ដេប៉ាតឺម៉ង់': deptDisplay,
         'ជំនាន់/ឆ្នាំសិក្សា': student.batch_year || '—',
@@ -1771,8 +1780,8 @@ const TeacherManageStudents = () => {
                           </span>
                         </td>
                         <td className="px-6 py-4 whitespace-nowrap">
-                          <div className="tstd-text-secondary text-sm text-gray-600 font-medium">
-                            {student.email || '—'}
+                          <div className="tstd-text-secondary text-sm text-gray-600 font-medium font-mono tracking-tight">
+                            {student.email ? maskEmailAddress(student.email) : '—'}
                           </div>
                           {student.phone && (
                             <div className="tstd-text-secondary text-xs text-gray-400 font-medium mt-0.5">
@@ -1970,8 +1979,8 @@ const TeacherManageStudents = () => {
                         <p className="tstd-text-secondary text-[10px] font-bold uppercase tracking-wider text-gray-400">
                           {t('អ៊ីមែល / ទូរស័ព្ទ', 'Email / Phone')}
                         </p>
-                        <p className="tstd-text-secondary text-sm text-gray-600 font-medium break-all mt-0.5">
-                          {student.email || '—'}
+                        <p className="tstd-text-secondary text-sm text-gray-600 font-medium font-mono break-all mt-0.5">
+                          {student.email ? maskEmailAddress(student.email) : '—'}
                         </p>
                         {student.phone && (
                           <p className="tstd-text-secondary text-xs text-gray-400 font-medium mt-0.5">
