@@ -26,101 +26,117 @@ class AdminReportController extends Controller
      */
     public function overview()
     {
-        $payload = Cache::remember('admin_overview_report', 5, function () {
-            $totalStudents = Student::count();
-            $totalEnrollments = Enrollment::count();
-            $totalTeachers = Teacher::count();
-            $totalDepartments = Department::count();
-            $totalCourses = Course::count();
-            $totalLessons = Lesson::count();
-            $totalAssignments = Assignment::count();
+        try {
+            $payload = Cache::remember('admin_overview_report', 5, function () {
+                $totalStudents = Student::count();
+                $totalEnrollments = Enrollment::count();
+                $totalTeachers = Teacher::count();
+                $totalDepartments = Department::count();
+                $totalCourses = Course::count();
+                $totalLessons = Lesson::count();
+                $totalAssignments = Assignment::count();
 
-            $attStats = Attendance::selectRaw("
-                COUNT(*) as total_records,
-                SUM(CASE WHEN LOWER(status) = 'present' THEN 1 ELSE 0 END) as total_present,
-                SUM(CASE WHEN LOWER(status) = 'late' THEN 1 ELSE 0 END) as total_late,
-                SUM(CASE WHEN LOWER(status) IN ('permission', 'excused', 'leave') THEN 1 ELSE 0 END) as total_permission
-            ")->first();
+                $attStats = Attendance::selectRaw("
+                    COUNT(*) as total_records,
+                    SUM(CASE WHEN LOWER(status) = 'present' THEN 1 ELSE 0 END) as total_present,
+                    SUM(CASE WHEN LOWER(status) = 'late' THEN 1 ELSE 0 END) as total_late,
+                    SUM(CASE WHEN LOWER(status) IN ('permission', 'excused', 'leave') THEN 1 ELSE 0 END) as total_permission
+                ")->first();
 
-            $totalAtt = (int) ($attStats->total_records ?? 0);
-            $effective = (int) ($attStats->total_present ?? 0)
-                + (int) ($attStats->total_late ?? 0)
-                + ((int) ($attStats->total_permission ?? 0) * 0.5);
-            $overallAttendanceRate = $totalAtt > 0
-                ? min(100, round(($effective / $totalAtt) * 100, 1))
-                : 0;
+                $totalAtt = (int) ($attStats->total_records ?? 0);
+                $effective = (int) ($attStats->total_present ?? 0)
+                    + (int) ($attStats->total_late ?? 0)
+                    + ((int) ($attStats->total_permission ?? 0) * 0.5);
+                $overallAttendanceRate = $totalAtt > 0
+                    ? min(100, round(($effective / $totalAtt) * 100, 1))
+                    : 0;
 
-            $deptCols = ['id', 'department_name'];
-            if (Schema::hasColumn('departments', 'department_code')) {
-                $deptCols[] = 'department_code';
-            }
+                $deptCols = ['id', 'department_name'];
+                if (Schema::hasColumn('departments', 'department_code')) {
+                    $deptCols[] = 'department_code';
+                }
 
-            $depts = DB::table('departments')
-                ->select($deptCols)
-                ->orderBy('department_name')
-                ->get();
+                $depts = DB::table('departments')
+                    ->select($deptCols)
+                    ->orderBy('department_name')
+                    ->get();
 
-            $stuByDept = DB::table('students')
-                ->selectRaw('department_id, COUNT(*) as cnt')
-                ->groupBy('department_id')
-                ->pluck('cnt', 'department_id');
+                $stuByDept = DB::table('students')
+                    ->selectRaw('department_id, COUNT(*) as cnt')
+                    ->groupBy('department_id')
+                    ->pluck('cnt', 'department_id');
 
-            $tchByDept = DB::table('teachers')
-                ->selectRaw('department_id, COUNT(*) as cnt')
-                ->groupBy('department_id')
-                ->pluck('cnt', 'department_id');
+                $tchByDept = DB::table('teachers')
+                    ->selectRaw('department_id, COUNT(*) as cnt')
+                    ->groupBy('department_id')
+                    ->pluck('cnt', 'department_id');
 
-            $crsByDept = DB::table('courses')
-                ->selectRaw('department_id, COUNT(*) as cnt')
-                ->groupBy('department_id')
-                ->pluck('cnt', 'department_id');
+                $crsByDept = DB::table('courses')
+                    ->selectRaw('department_id, COUNT(*) as cnt')
+                    ->groupBy('department_id')
+                    ->pluck('cnt', 'department_id');
 
-            $departmentDistribution = $depts->map(function ($dept) use ($stuByDept, $tchByDept, $crsByDept) {
+                $departmentDistribution = $depts->map(function ($dept) use ($stuByDept, $tchByDept, $crsByDept) {
+                    return [
+                        'id' => $dept->id,
+                        'department_name' => $dept->department_name,
+                        'department_code' => $dept->department_code ?? null,
+                        'students_count' => (int) ($stuByDept[$dept->id] ?? 0),
+                        'teachers_count' => (int) ($tchByDept[$dept->id] ?? 0),
+                        'courses_count' => (int) ($crsByDept[$dept->id] ?? 0),
+                    ];
+                })->values()->all();
+
+                $hasEnrolledDate = Schema::hasColumn('enrollments', 'enrolled_date');
+                $hasCreatedAt = Schema::hasColumn('enrollments', 'created_at');
+                $enrollmentTrend = [];
+
+                if ($hasEnrolledDate || $hasCreatedAt) {
+                    $dateExpr = ($hasEnrolledDate && $hasCreatedAt)
+                        ? 'COALESCE(enrolled_date, created_at)'
+                        : ($hasEnrolledDate ? 'enrolled_date' : 'created_at');
+
+                    $sixMonthsAgo = now('Asia/Phnom_Penh')->subMonths(5)->startOfMonth()->toDateTimeString();
+
+                    $enrollmentTrend = DB::table('enrollments')
+                        ->selectRaw("DATE_FORMAT({$dateExpr}, '%Y-%m') as month, COUNT(*) as count")
+                        ->whereRaw("{$dateExpr} >= ?", [$sixMonthsAgo])
+                        ->groupByRaw("DATE_FORMAT({$dateExpr}, '%Y-%m')")
+                        ->orderBy('month')
+                        ->get()
+                        ->map(fn ($row) => [
+                            'month' => $row->month,
+                            'count' => (int) $row->count,
+                        ])
+                        ->values()
+                        ->all();
+                }
+
                 return [
-                    'id' => $dept->id,
-                    'department_name' => $dept->department_name,
-                    'department_code' => $dept->department_code ?? null,
-                    'students_count' => (int) ($stuByDept[$dept->id] ?? 0),
-                    'teachers_count' => (int) ($tchByDept[$dept->id] ?? 0),
-                    'courses_count' => (int) ($crsByDept[$dept->id] ?? 0),
+                    'stats' => [
+                        'total_students' => $totalStudents,
+                        'total_enrollments' => $totalEnrollments,
+                        'total_teachers' => $totalTeachers,
+                        'total_departments' => $totalDepartments,
+                        'total_courses' => $totalCourses,
+                        'total_lessons' => $totalLessons,
+                        'overall_attendance_rate' => $overallAttendanceRate,
+                        'total_assignments' => $totalAssignments,
+                    ],
+                    'department_distribution' => $departmentDistribution,
+                    'enrollment_trend' => $enrollmentTrend,
                 ];
-            })->values()->all();
+            });
 
-            $dateExpr = Schema::hasColumn('enrollments', 'enrolled_date')
-                ? 'COALESCE(enrolled_date, created_at)'
-                : 'created_at';
-            $sixMonthsAgo = now('Asia/Phnom_Penh')->subMonths(5)->startOfMonth();
-
-            $enrollmentTrend = DB::table('enrollments')
-                ->selectRaw("DATE_FORMAT({$dateExpr}, '%Y-%m') as month, COUNT(*) as count")
-                ->whereRaw("{$dateExpr} >= ?", [$sixMonthsAgo])
-                ->groupBy(DB::raw("DATE_FORMAT({$dateExpr}, '%Y-%m')"))
-                ->orderBy('month')
-                ->get()
-                ->map(fn ($row) => [
-                    'month' => $row->month,
-                    'count' => (int) $row->count,
-                ])
-                ->values()
-                ->all();
-
-            return [
-                'stats' => [
-                    'total_students' => $totalStudents,
-                    'total_enrollments' => $totalEnrollments,
-                    'total_teachers' => $totalTeachers,
-                    'total_departments' => $totalDepartments,
-                    'total_courses' => $totalCourses,
-                    'total_lessons' => $totalLessons,
-                    'overall_attendance_rate' => $overallAttendanceRate,
-                    'total_assignments' => $totalAssignments,
-                ],
-                'department_distribution' => $departmentDistribution,
-                'enrollment_trend' => $enrollmentTrend,
-            ];
-        });
-
-        return response()->json($payload);
+            return response()->json($payload);
+        } catch (\Throwable $e) {
+            \Illuminate\Support\Facades\Log::error('AdminReport overview error: ' . $e->getMessage());
+            return response()->json([
+                'message' => 'Failed to load overview report',
+                'error' => $e->getMessage(),
+                'line' => $e->getLine(),
+            ], 500);
+        }
     }
 
     /**
