@@ -252,6 +252,7 @@ class AdminTeacherController extends Controller
                 $q->where('first_name', 'like', "%{$search}%")
                   ->orWhere('last_name', 'like', "%{$search}%")
                   ->orWhere(DB::raw("CONCAT(first_name, ' ', last_name)"), 'like', "%{$search}%")
+                  ->orWhere(DB::raw("CONCAT(last_name, ' ', first_name)"), 'like', "%{$search}%")
                   ->orWhere('teacher_code', 'like', "%{$search}%")
                   ->orWhere('email', 'like', "%{$search}%")
                   ->orWhere('phone', 'like', "%{$search}%")
@@ -449,8 +450,8 @@ class AdminTeacherController extends Controller
                     'first_name' => $cleanFirst,
                     'last_name' => $cleanLast,
                     'email' => $cleanEmail,
-                    'phone' => $validated['phone'] ?? $teacher->user->phone,
-                    'gender' => $validated['gender'] ?? $teacher->user->gender,
+                    'phone' => array_key_exists('phone', $validated) ? $validated['phone'] : $teacher->user->phone,
+                    'gender' => array_key_exists('gender', $validated) ? $validated['gender'] : $teacher->user->gender,
                     'status' => $validated['status'] ?? $teacher->user->status,
                     'profile_image' => $profileImagePath ?? $teacher->user->profile_image,
                 ];
@@ -468,14 +469,14 @@ class AdminTeacherController extends Controller
                     : $teacher->teacher_code,
                 'first_name' => $cleanFirst,
                 'last_name' => $cleanLast,
-                'gender' => $validated['gender'] ?? $teacher->gender,
+                'gender' => array_key_exists('gender', $validated) ? $validated['gender'] : $teacher->gender,
                 'date_of_birth' => array_key_exists('date_of_birth', $validated)
                     ? $this->normalizeDateOfBirth($validated['date_of_birth'])
                     : $teacher->date_of_birth,
                 'email' => $cleanEmail,
-                'phone' => $validated['phone'] ?? $teacher->phone,
-                'department_id' => $validated['department_id'] ?? $teacher->department_id,
-                'specialization' => $validated['specialization'] ?? $teacher->specialization,
+                'phone' => array_key_exists('phone', $validated) ? $validated['phone'] : $teacher->phone,
+                'department_id' => array_key_exists('department_id', $validated) ? $validated['department_id'] : $teacher->department_id,
+                'specialization' => array_key_exists('specialization', $validated) ? $validated['specialization'] : $teacher->specialization,
                 'employment_type' => $validated['employment_type'] ?? $teacher->employment_type,
                 'profile_image' => $profileImagePath,
             ]);
@@ -483,8 +484,9 @@ class AdminTeacherController extends Controller
 
         Cache::forget('admin_dashboard_stats');
         Cache::forget('admin_overview_report');
-        if ($teacher->user_id) {
+            if ($teacher->user_id) {
             Cache::forget('lms_auth_user_payload_' . $teacher->user_id);
+            Cache::forget('teacher_dashboard_v2_' . $teacher->user_id);
         }
 
         $freshTeacher = $teacher->fresh(['department:id,department_name', 'user:id,status,email', 'role:id,role_name']);
@@ -500,18 +502,22 @@ class AdminTeacherController extends Controller
      * Remove the specified teacher
      * DELETE /admin/teachers/{teacher}
      */
-    public function destroy(Teacher $teacher)
+   public function destroy(Teacher $teacher)
     {
+        $teacherIds = array_values(array_unique(array_filter([
+            (int) $teacher->id,
+            $teacher->user_id ? (int) $teacher->user_id : null,
+        ])));
+
+        if (DB::table('courses')->whereIn('teacher_id', $teacherIds)->exists()) {
+            return response()->json([
+                'message' => 'មិនអាចលុបគ្រូបង្រៀនដែលកំពុងបង្រៀនមុខវិជ្ជាបានទេ សូមផ្លាស់ប្ដូរគ្រូប្រចាំមុខវិជ្ជាជាមុនសិន',
+            ], 400);
+        }
+
         $teacherName = trim($teacher->first_name . ' ' . $teacher->last_name);
         $userId = $teacher->user_id;
-
-        if (
-            $teacher->profile_image &&
-            !str_starts_with($teacher->profile_image, 'data:') &&
-            !str_starts_with($teacher->profile_image, 'http')
-        ) {
-            Storage::disk('public')->delete($teacher->profile_image);
-        }
+        $oldImage = $teacher->profile_image;
 
         DB::transaction(function () use ($teacher) {
             $targetUser = $teacher->user;
@@ -521,10 +527,19 @@ class AdminTeacherController extends Controller
             }
         });
 
+        if (
+            $oldImage &&
+            !str_starts_with($oldImage, 'data:') &&
+            !str_starts_with($oldImage, 'http')
+        ) {
+            Storage::disk('public')->delete(preg_replace('/^\/?storage\//', '', ltrim($oldImage, '/')));
+        }
+
         Cache::forget('admin_dashboard_stats');
         Cache::forget('admin_overview_report');
         if ($userId) {
             Cache::forget('lms_auth_user_payload_' . $userId);
+            Cache::forget('teacher_dashboard_v2_' . $userId);
         }
 
         return response()->json([
@@ -683,7 +698,7 @@ class AdminTeacherController extends Controller
                 ->map(fn ($e) => strtolower(trim($e)))
                 ->unique()
                 ->toArray();
-
+            $validDeptIds = Department::pluck('id')->map(fn ($id) => (int) $id)->all();
             foreach ($request->teachers as $index => $item) {
                 $cleanEmail = strtolower(trim($item['email']));
 
@@ -734,7 +749,9 @@ class AdminTeacherController extends Controller
                     'date_of_birth' => $this->normalizeDateOfBirth($item['date_of_birth'] ?? null),
                     'email' => $cleanEmail,
                     'phone' => $item['phone'] ?? null,
-                    'department_id' => $item['department_id'] ?? null,
+                    'department_id' => (!empty($item['department_id']) && in_array((int) $item['department_id'], $validDeptIds, true))
+                        ? (int) $item['department_id']
+                        : null,
                     'specialization' => $item['specialization'] ?? null,
                     'employment_type' => $employmentType,
                 ]);

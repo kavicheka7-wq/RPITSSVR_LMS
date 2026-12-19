@@ -389,35 +389,63 @@ const AdminReports = () => {
   });
 
   // ==========================================================================
-  // 📌 ផ្នែកទី ៣៖ ការទាញទិន្នន័យពី BACKEND API (30s Cache TTL)
+  // 📌 ផ្នែកទី ៣៖ ការទាញទិន្នន័យពី BACKEND API + Auto-Sync (10s) & Tab Focus (2s)
   // ==========================================================================
-  const fetchMetadata = useCallback(async () => {
-    try {
-      const [deptList, courseList] = await Promise.all([
-        getCachedDepartments().catch(() => []),
-        getCachedCourses().catch(() => []),
-      ]);
-      if (Array.isArray(deptList)) {
-        setDepartments(deptList);
-        ADMIN_REPORTS_MEM_CACHE.departments = deptList;
-        safeWriteJsonMulti(
-          [getDeptsCacheKey(currentAdminId), CACHE_KEY_SHARED_DEPTS],
-          deptList
-        );
+  const lastSyncedTabAtRef = useRef(0);
+  const lastPayloadSigRef = useRef({
+    enrollments: '',
+    attendance: '',
+    academic: '',
+  });
+
+  const buildCleanParams = useCallback((rawObj) => {
+    const clean = {};
+    Object.entries(rawObj).forEach(([key, val]) => {
+      if (val !== '' && val !== null && val !== undefined) {
+        clean[key] = val;
       }
-      if (Array.isArray(courseList)) {
-        setCourses(courseList);
-        ADMIN_REPORTS_MEM_CACHE.courses = courseList;
-        safeWriteJsonMulti(
-          [getCoursesCacheKey(currentAdminId), CACHE_KEY_SHARED_COURSES],
-          courseList
-        );
-      }
-    } catch {}
-  }, [currentAdminId]);
+    });
+    return clean;
+  }, []);
+
+  const fetchMetadata = useCallback(
+    async (forceRefresh = false) => {
+      try {
+        const [deptList, courseList] = await Promise.all([
+          getCachedDepartments(forceRefresh).catch(() => []),
+          getCachedCourses(forceRefresh).catch(() => []),
+        ]);
+        if (
+          Array.isArray(deptList) &&
+          JSON.stringify(ADMIN_REPORTS_MEM_CACHE.departments) !==
+            JSON.stringify(deptList)
+        ) {
+          setDepartments(deptList);
+          ADMIN_REPORTS_MEM_CACHE.departments = deptList;
+          safeWriteJsonMulti(
+            [getDeptsCacheKey(currentAdminId), CACHE_KEY_SHARED_DEPTS],
+            deptList
+          );
+        }
+        if (
+          Array.isArray(courseList) &&
+          JSON.stringify(ADMIN_REPORTS_MEM_CACHE.courses) !==
+            JSON.stringify(courseList)
+        ) {
+          setCourses(courseList);
+          ADMIN_REPORTS_MEM_CACHE.courses = courseList;
+          safeWriteJsonMulti(
+            [getCoursesCacheKey(currentAdminId), CACHE_KEY_SHARED_COURSES],
+            courseList
+          );
+        }
+      } catch {}
+    },
+    [currentAdminId]
+  );
 
   useEffect(() => {
-    const tTimer = setTimeout(() => fetchMetadata(), 200);
+    const tTimer = setTimeout(() => fetchMetadata(false), 200);
     return () => clearTimeout(tTimer);
   }, [fetchMetadata]);
 
@@ -443,140 +471,201 @@ const AdminReports = () => {
     return () => clearTimeout(timer);
   }, [searchQuery]);
 
-  const fetchReportData = useCallback(async () => {
-    if (
-      activeTab === 'overview' &&
-      ADMIN_REPORTS_MEM_CACHE.uid === currentAdminId &&
-      ADMIN_REPORTS_MEM_CACHE.overview &&
-      Date.now() - ADMIN_REPORTS_MEM_CACHE.lastSyncedOverviewAt < 30000
-    ) {
-      return;
-    }
-
-    if (abortControllerRef.current) {
-      abortControllerRef.current.abort();
-    }
-    const abortController = new AbortController();
-    abortControllerRef.current = abortController;
-    const config = { signal: abortController.signal };
-
-    const isDefaultFilter =
-      !selectedDept &&
-      !selectedCourse &&
-      !selectedStatus &&
-      !dateFrom &&
-      !dateTo &&
-      !debouncedSearch;
-
-    try {
-      let res;
-      if (activeTab === 'overview') {
-        res = await api.get('/admin/reports/overview', config);
-        const d = res.data || {};
-        const formatted = {
-          ...d,
-          stats: d.stats || DEFAULT_OVERVIEW_STATE.stats,
-          department_distribution: Array.isArray(d.department_distribution)
-            ? d.department_distribution
-            : [],
-          enrollment_trend: Array.isArray(d.enrollment_trend)
-            ? d.enrollment_trend
-            : [],
-        };
-        setOverviewData(formatted);
-        ADMIN_REPORTS_MEM_CACHE.uid = currentAdminId;
-        ADMIN_REPORTS_MEM_CACHE.overview = formatted;
-        ADMIN_REPORTS_MEM_CACHE.lastSyncedOverviewAt = Date.now();
-        safeWriteJsonMulti(
-          [getOverviewCacheKey(currentAdminId), CACHE_KEY_LEGACY_OVERVIEW],
-          formatted
-        );
-      } else if (activeTab === 'enrollments') {
-        const params = {
-          department_id: selectedDept,
-          course_id: selectedCourse,
-          status: selectedStatus,
-          search: debouncedSearch,
-          page: enrollmentPage,
-          per_page: 200,
-        };
-        res = await api.get('/admin/reports/enrollments', { ...config, params });
-        const d = res.data || {};
-        const rows = Array.isArray(d.data) ? d.data : [];
-        const formattedEnr = { ...d, data: rows, summary: d.summary || {} };
-        setEnrollmentData(formattedEnr);
-        setEnrollmentMeta(d.meta || {});
-        if (isDefaultFilter && enrollmentPage === 1) {
-          ADMIN_REPORTS_MEM_CACHE.enrollments = formattedEnr;
-          ADMIN_REPORTS_MEM_CACHE.enrollmentMeta = d.meta || {};
-          safeWriteJsonMulti([getEnrollmentsCacheKey(currentAdminId)], formattedEnr);
-        }
-      } else if (activeTab === 'attendance') {
-        const params = {
-          department_id: selectedDept,
-          course_id: selectedCourse,
-          date_from: dateFrom,
-          date_to: dateTo,
-        };
-        res = await api.get('/admin/reports/attendance', { ...config, params });
-        const d = res.data || {};
-        const formattedAtt = {
-          ...d,
-          course_breakdown: Array.isArray(d.course_breakdown)
-            ? d.course_breakdown
-            : [],
-          summary: d.summary || {},
-        };
-        setAttendanceData(formattedAtt);
-        if (isDefaultFilter) {
-          ADMIN_REPORTS_MEM_CACHE.attendance = formattedAtt;
-          safeWriteJsonMulti([getAttendanceCacheKey(currentAdminId)], formattedAtt);
-        }
-      } else if (activeTab === 'academic') {
-        const params = {
-          department_id: selectedDept,
-          course_id: selectedCourse,
-          search: debouncedSearch,
-          page: academicPage,
-          per_page: 200,
-        };
-        res = await api.get('/admin/reports/academic', { ...config, params });
-        const d = res.data || {};
-        const rows = Array.isArray(d.data) ? d.data : [];
-        const formattedAcad = { ...d, data: rows, summary: d.summary || {} };
-        setAcademicData(formattedAcad);
-        setAcademicMeta(d.meta || {});
-        if (isDefaultFilter && academicPage === 1) {
-          ADMIN_REPORTS_MEM_CACHE.academic = formattedAcad;
-          ADMIN_REPORTS_MEM_CACHE.academicMeta = d.meta || {};
-          safeWriteJsonMulti([getAcademicCacheKey(currentAdminId)], formattedAcad);
-        }
-      }
-    } catch (err) {
+  const fetchReportData = useCallback(
+    async (forceRefresh = false) => {
       if (
-        err.name !== 'CanceledError' &&
-        err.name !== 'AbortError' &&
-        err.code !== 'ERR_CANCELED'
+        !forceRefresh &&
+        activeTab === 'overview' &&
+        ADMIN_REPORTS_MEM_CACHE.uid === currentAdminId &&
+        ADMIN_REPORTS_MEM_CACHE.overview &&
+        Date.now() - ADMIN_REPORTS_MEM_CACHE.lastSyncedOverviewAt < 2000
       ) {
-        console.error('Failed to load report data:', err);
+        return;
       }
-    }
-  }, [
-    activeTab,
-    selectedDept,
-    selectedCourse,
-    selectedStatus,
-    dateFrom,
-    dateTo,
-    debouncedSearch,
-    enrollmentPage,
-    academicPage,
-    currentAdminId,
-  ]);
+
+      if (abortControllerRef.current) {
+        abortControllerRef.current.abort();
+      }
+      const abortController = new AbortController();
+      abortControllerRef.current = abortController;
+      const config = { signal: abortController.signal };
+
+      const isDefaultFilter =
+        !selectedDept &&
+        !selectedCourse &&
+        !selectedStatus &&
+        !dateFrom &&
+        !dateTo &&
+        !debouncedSearch;
+
+      try {
+        let res;
+        if (activeTab === 'overview') {
+          res = await api.get('/admin/reports/overview', config);
+          if (abortController.signal.aborted || res.data?.error_debug) return;
+
+          const d = res.data?.stats ? res.data : res.data?.data || res.data || {};
+          const formatted = {
+            ...d,
+            stats: d.stats || DEFAULT_OVERVIEW_STATE.stats,
+            department_distribution: Array.isArray(d.department_distribution)
+              ? d.department_distribution
+              : [],
+            enrollment_trend: Array.isArray(d.enrollment_trend)
+              ? d.enrollment_trend
+              : [],
+          };
+
+          ADMIN_REPORTS_MEM_CACHE.uid = currentAdminId;
+          ADMIN_REPORTS_MEM_CACHE.lastSyncedOverviewAt = Date.now();
+          lastSyncedTabAtRef.current = Date.now();
+
+          if (
+            JSON.stringify(ADMIN_REPORTS_MEM_CACHE.overview) !==
+            JSON.stringify(formatted)
+          ) {
+            setOverviewData(formatted);
+            ADMIN_REPORTS_MEM_CACHE.overview = formatted;
+            safeWriteJsonMulti(
+              [getOverviewCacheKey(currentAdminId), CACHE_KEY_LEGACY_OVERVIEW],
+              formatted
+            );
+          }
+        } else if (activeTab === 'enrollments') {
+          const params = buildCleanParams({
+            department_id: selectedDept,
+            course_id: selectedCourse,
+            status: selectedStatus,
+            search: debouncedSearch,
+            page: enrollmentPage,
+            per_page: 200,
+          });
+          res = await api.get('/admin/reports/enrollments', { ...config, params });
+          if (abortController.signal.aborted || res.data?.error_debug) return;
+
+          const d = res.data || {};
+          const rows = Array.isArray(d.data) ? d.data : [];
+          const formattedEnr = { ...d, data: rows, summary: d.summary || {} };
+          const nextSig = `${JSON.stringify(params)}|${JSON.stringify(formattedEnr)}|${JSON.stringify(d.meta || {})}`;
+
+          lastSyncedTabAtRef.current = Date.now();
+          if (lastPayloadSigRef.current.enrollments !== nextSig) {
+            lastPayloadSigRef.current.enrollments = nextSig;
+            setEnrollmentData(formattedEnr);
+            setEnrollmentMeta(d.meta || {});
+            if (isDefaultFilter && enrollmentPage === 1) {
+              ADMIN_REPORTS_MEM_CACHE.enrollments = formattedEnr;
+              ADMIN_REPORTS_MEM_CACHE.enrollmentMeta = d.meta || {};
+              safeWriteJsonMulti([getEnrollmentsCacheKey(currentAdminId)], formattedEnr);
+            }
+          }
+        } else if (activeTab === 'attendance') {
+          const params = buildCleanParams({
+            department_id: selectedDept,
+            course_id: selectedCourse,
+            date_from: dateFrom,
+            date_to: dateTo,
+          });
+          res = await api.get('/admin/reports/attendance', { ...config, params });
+          if (abortController.signal.aborted || res.data?.error_debug) return;
+
+          const d = res.data || {};
+          const formattedAtt = {
+            ...d,
+            course_breakdown: Array.isArray(d.course_breakdown)
+              ? d.course_breakdown
+              : [],
+            summary: d.summary || {},
+          };
+          const nextSig = `${JSON.stringify(params)}|${JSON.stringify(formattedAtt)}`;
+
+          lastSyncedTabAtRef.current = Date.now();
+          if (lastPayloadSigRef.current.attendance !== nextSig) {
+            lastPayloadSigRef.current.attendance = nextSig;
+            setAttendanceData(formattedAtt);
+            if (isDefaultFilter) {
+              ADMIN_REPORTS_MEM_CACHE.attendance = formattedAtt;
+              safeWriteJsonMulti([getAttendanceCacheKey(currentAdminId)], formattedAtt);
+            }
+          }
+        } else if (activeTab === 'academic') {
+          const params = buildCleanParams({
+            department_id: selectedDept,
+            course_id: selectedCourse,
+            search: debouncedSearch,
+            page: academicPage,
+            per_page: 200,
+          });
+          res = await api.get('/admin/reports/academic', { ...config, params });
+          if (abortController.signal.aborted || res.data?.error_debug) return;
+
+          const d = res.data || {};
+          const rows = Array.isArray(d.data) ? d.data : [];
+          const formattedAcad = { ...d, data: rows, summary: d.summary || {} };
+          const nextSig = `${JSON.stringify(params)}|${JSON.stringify(formattedAcad)}|${JSON.stringify(d.meta || {})}`;
+
+          lastSyncedTabAtRef.current = Date.now();
+          if (lastPayloadSigRef.current.academic !== nextSig) {
+            lastPayloadSigRef.current.academic = nextSig;
+            setAcademicData(formattedAcad);
+            setAcademicMeta(d.meta || {});
+            if (isDefaultFilter && academicPage === 1) {
+              ADMIN_REPORTS_MEM_CACHE.academic = formattedAcad;
+              ADMIN_REPORTS_MEM_CACHE.academicMeta = d.meta || {};
+              safeWriteJsonMulti([getAcademicCacheKey(currentAdminId)], formattedAcad);
+            }
+          }
+        }
+      } catch (err) {
+        if (
+          err.name !== 'CanceledError' &&
+          err.name !== 'AbortError' &&
+          err.code !== 'ERR_CANCELED'
+        ) {
+          console.error('Failed to load report data:', err);
+        }
+      }
+    },
+    [
+      activeTab,
+      selectedDept,
+      selectedCourse,
+      selectedStatus,
+      dateFrom,
+      dateTo,
+      debouncedSearch,
+      enrollmentPage,
+      academicPage,
+      currentAdminId,
+      buildCleanParams,
+    ]
+  );
 
   useEffect(() => {
-    fetchReportData();
+    fetchReportData(false);
+
+    const handleVisibilityOrFocus = () => {
+      if (
+        document.visibilityState === 'visible' &&
+        Date.now() - lastSyncedTabAtRef.current > 2000
+      ) {
+        fetchReportData(true);
+      }
+    };
+
+    const syncInterval = setInterval(() => {
+      if (document.visibilityState === 'visible') {
+        fetchReportData(true);
+      }
+    }, 10000);
+
+    window.addEventListener('focus', handleVisibilityOrFocus);
+    document.addEventListener('visibilitychange', handleVisibilityOrFocus);
+
     return () => {
+      clearInterval(syncInterval);
+      window.removeEventListener('focus', handleVisibilityOrFocus);
+      document.removeEventListener('visibilitychange', handleVisibilityOrFocus);
       if (abortControllerRef.current) {
         abortControllerRef.current.abort();
       }
