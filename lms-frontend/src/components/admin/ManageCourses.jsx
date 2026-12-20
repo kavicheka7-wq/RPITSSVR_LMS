@@ -473,6 +473,7 @@ const ManageCourses = () => {
 
   const [showDeleteModal, setShowDeleteModal] = useState(false);
   const [courseToDelete, setCourseToDelete] = useState(null);
+  const [deleteError, setDeleteError] = useState('');
 
   const [showImportModal, setShowImportModal] = useState(false);
   const [importPreview, setImportPreview] = useState([]);
@@ -967,6 +968,7 @@ const ManageCourses = () => {
   };
 
   const handleDeleteClick = (course) => {
+    setDeleteError('');
     setCourseToDelete(course);
     setShowDeleteModal(true);
   };
@@ -976,30 +978,30 @@ const ManageCourses = () => {
 
     const deletedId = courseToDelete.id;
     const deletedName = courseToDelete.course_name;
-    const previousCourses = [...courses];
-    const previousMeta = { ...meta };
 
     setIsDeleting(true);
-    setShowDeleteModal(false);
-    setCourseToDelete(null);
-
-    const newMeta = {
-      ...meta,
-      total: Math.max(0, (meta.total || 1) - 1),
-    };
-    setMeta(newMeta);
-
-    setCourses((prev) => {
-      const newList = prev.filter((c) => String(c.id) !== String(deletedId));
-      if (page === 1 && !debouncedSearch) {
-        persistCoursesToAllCaches(currentAdminId, newList, newMeta);
-      }
-      return newList;
-    });
+    setDeleteError('');
 
     try {
       await api.delete(`/admin/courses/${deletedId}`);
+
+      const newMeta = {
+        ...meta,
+        total: Math.max(0, (meta.total || 1) - 1),
+      };
+      setMeta(newMeta);
+
+      setCourses((prev) => {
+        const newList = prev.filter((c) => String(c.id) !== String(deletedId));
+        if (page === 1 && !debouncedSearch) {
+          persistCoursesToAllCaches(currentAdminId, newList, newMeta);
+        }
+        return newList;
+      });
+
       clearCoursesCache();
+      setShowDeleteModal(false);
+      setCourseToDelete(null);
       await fetchCourses(true);
 
       pushLocalNotification({
@@ -1011,10 +1013,14 @@ const ManageCourses = () => {
         link: '/courses',
       });
     } catch (error) {
-      console.error('Delete course error:', error);
-      setCourses(previousCourses);
-      setMeta(previousMeta);
-      persistCoursesToAllCaches(currentAdminId, previousCourses, previousMeta);
+      console.error('Delete course error:', error.response?.data || error);
+      const errMsg =
+        error.response?.data?.message ||
+        t(
+          'មិនអាចលុបមុខវិជ្ជានេះបានទេ សូមពិនិត្យម្ដងទៀត!',
+          'Failed to delete this course!'
+        );
+      setDeleteError(String(errMsg));
     } finally {
       setIsDeleting(false);
     }
