@@ -580,6 +580,7 @@ const ManageTeachers = () => {
 
   const [showDeleteModal, setShowDeleteModal] = useState(false);
   const [teacherToDelete, setTeacherToDelete] = useState(null);
+  const [deleteError, setDeleteError] = useState('');
 
   const [showImportModal, setShowImportModal] = useState(false);
   const [importPreview, setImportPreview] = useState([]);
@@ -1107,6 +1108,7 @@ const ManageTeachers = () => {
   };
 
   const handleDeleteClick = (teacher) => {
+    setDeleteError('');
     setTeacherToDelete(teacher);
     setShowDeleteModal(true);
   };
@@ -1116,33 +1118,34 @@ const ManageTeachers = () => {
 
     const deletedId = teacherToDelete.id;
     const deletedName = getTeacherFullName(teacherToDelete);
-    const previousTeachers = [...teachers];
-    const previousMeta = { ...meta };
 
     setIsDeleting(true);
-    setShowDeleteModal(false);
-    setTeacherToDelete(null);
-
-    const newMeta = { ...meta, total: Math.max(0, (meta.total || 1) - 1) };
-    setMeta(newMeta);
-    ADMIN_TEACHERS_MEM_CACHE.meta = newMeta;
-
-    setTeachers((prev) => {
-      const newList = prev.filter((item) => item.id !== deletedId);
-      if (page === 1 && !debouncedSearch) {
-        ADMIN_TEACHERS_MEM_CACHE.teachers = newList;
-        safeWriteTeachersStorageMulti(
-          [getTeachersCacheKey(currentAdminId), CACHE_KEY_SHARED_TEACHERS],
-          newList,
-          currentAdminId,
-          newMeta
-        );
-      }
-      return newList;
-    });
+    setDeleteError('');
 
     try {
       await api.delete(`/admin/teachers/${deletedId}`);
+
+      const newMeta = { ...meta, total: Math.max(0, (meta.total || 1) - 1) };
+      setMeta(newMeta);
+      ADMIN_TEACHERS_MEM_CACHE.meta = newMeta;
+
+      setTeachers((prev) => {
+        const newList = prev.filter((item) => item.id !== deletedId);
+        if (page === 1 && !debouncedSearch) {
+          ADMIN_TEACHERS_MEM_CACHE.teachers = newList;
+          safeWriteTeachersStorageMulti(
+            [getTeachersCacheKey(currentAdminId), CACHE_KEY_SHARED_TEACHERS],
+            newList,
+            currentAdminId,
+            newMeta
+          );
+        }
+        return newList;
+      });
+
+      setShowDeleteModal(false);
+      setTeacherToDelete(null);
+
       pushLocalNotification({
         titleKm: 'បានលុបគណនីគ្រូបង្រៀនចេញពីប្រព័ន្ធ',
         titleEn: 'Teacher Account Deleted',
@@ -1152,11 +1155,14 @@ const ManageTeachers = () => {
         link: '/teachers',
       });
     } catch (error) {
-      console.error('Failed to delete teacher:', error);
-      setTeachers(previousTeachers);
-      setMeta(previousMeta);
-      ADMIN_TEACHERS_MEM_CACHE.teachers = previousTeachers;
-      ADMIN_TEACHERS_MEM_CACHE.meta = previousMeta;
+      console.error('Failed to delete teacher:', error.response?.data || error);
+      const errMsg =
+        error.response?.data?.message ||
+        t(
+          'មិនអាចលុបគណនីគ្រូបង្រៀននេះបានទេ សូមពិនិត្យម្ដងទៀត!',
+          'Failed to delete this teacher account!'
+        );
+      setDeleteError(String(errMsg));
     } finally {
       setIsDeleting(false);
     }

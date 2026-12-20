@@ -481,31 +481,70 @@ class AdminTeacherController extends Controller
      * Remove the specified teacher
      * DELETE /admin/teachers/{teacher}
      */
-    public function destroy(Teacher $teacher)
+    public function destroy($id)
     {
-        $teacherName = trim($teacher->first_name . ' ' . $teacher->last_name);
-        $userId = $teacher->user_id;
-
-        if (
-            $teacher->profile_image &&
-            !str_starts_with($teacher->profile_image, 'data:') &&
-            !str_starts_with($teacher->profile_image, 'http')
-        ) {
-            Storage::disk('public')->delete($teacher->profile_image);
+        $teacher = Teacher::with('user')->find($id);
+        if (!$teacher) {
+            return response()->json([
+                'message' => 'រកមិនឃើញទិន្នន័យគ្រូបង្រៀននេះទេ',
+            ], 404);
         }
 
-        DB::transaction(function () use ($teacher) {
-            $targetUser = $teacher->user;
-            $teacher->delete();
-            if ($targetUser) {
-                $targetUser->delete();
-            }
-        });
+        $teacherIds = array_values(array_unique(array_filter([
+            (int) $teacher->id,
+            $teacher->user_id ? (int) $teacher->user_id : null,
+        ])));
+
+        // ១. ឆែកមើលថាគ្រូកំពុងជាប់បង្រៀនមុខវិជ្ជាណាមួយឬអត់
+        $assignedCoursesCount = DB::table('courses')
+            ->whereIn('teacher_id', $teacherIds)
+            ->count();
+
+        if ($assignedCoursesCount > 0) {
+            return response()->json([
+                'message' => "មិនអាចលុបគ្រូបង្រៀននេះបានទេ ព្រោះកំពុងជាប់បង្រៀនចំនួន {$assignedCoursesCount} មុខវិជ្ជា។ សូមផ្លាស់ប្ដូរគ្រូប្រចាំមុខវិជ្ជាជាមុនសិន!",
+            ], 422);
+        }
+
+        $teacherName = trim($teacher->first_name . ' ' . $teacher->last_name);
+        $userId = $teacher->user_id;
+        $oldImage = $teacher->profile_image;
+
+        try {
+            DB::transaction(function () use ($teacher, $userId) {
+                $targetUser = $teacher->user;
+
+                if ($userId && method_exists($targetUser, 'tokens')) {
+                    $targetUser->tokens()->delete();
+                }
+
+                $teacher->delete();
+
+                if ($targetUser) {
+                    $targetUser->delete();
+                }
+            });
+        } catch (\Illuminate\Database\QueryException $e) {
+            return response()->json([
+                'message' => 'មិនអាចលុបគ្រូបង្រៀននេះបានទេ ដោយសារគណនីនេះនៅមានទិន្នន័យពាក់ព័ន្ធក្នុងប្រព័ន្ធ (មេរៀន កិច្ចការ ឬវត្តមាន)។ លោកអ្នកអាចប្ដូរស្ថានភាពទៅជា «អសកម្ម» ជំនួសវិញបាន។',
+                'error_detail' => $e->getMessage(),
+            ], 409);
+        }
+
+        // លុបរូបភាពពី Disk តែក្រោយពេល Database លុបជោគជ័យ
+        if (
+            $oldImage &&
+            !str_starts_with($oldImage, 'data:') &&
+            !str_starts_with($oldImage, 'http')
+        ) {
+            Storage::disk('public')->delete(preg_replace('/^\/?storage\//', '', ltrim($oldImage, '/')));
+        }
 
         Cache::forget('admin_dashboard_stats');
         Cache::forget('admin_overview_report');
         if ($userId) {
             Cache::forget('lms_auth_user_payload_' . $userId);
+            Cache::forget('teacher_dashboard_v2_' . $userId);
         }
 
         return response()->json([
