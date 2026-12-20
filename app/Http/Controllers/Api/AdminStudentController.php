@@ -15,6 +15,7 @@ use Illuminate\Support\Facades\Cache;
 use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Hash;
 use Illuminate\Support\Facades\Log;
+use Illuminate\Support\Facades\Schema;
 use Illuminate\Support\Facades\Storage;
 use Illuminate\Validation\Rule;
 
@@ -371,6 +372,7 @@ class AdminStudentController extends Controller
                 $q->where('first_name', 'like', "%{$search}%")
                   ->orWhere('last_name', 'like', "%{$search}%")
                   ->orWhere(DB::raw("CONCAT(first_name, ' ', last_name)"), 'like', "%{$search}%")
+                  ->orWhere(DB::raw("CONCAT(last_name, ' ', first_name)"), 'like', "%{$search}%")
                   ->orWhere('student_code', 'like', "%{$search}%")
                   ->orWhere('email', 'like', "%{$search}%")
                   ->orWhere('phone', 'like', "%{$search}%");
@@ -600,36 +602,131 @@ class AdminStudentController extends Controller
         ]);
     }
 
-    public function destroy(Student $student)
+    public function destroy($id)
     {
-        $studentName = trim($student->first_name . ' ' . $student->last_name);
-        $userId = $student->user_id;
-
-        if (
-            $student->profile_image &&
-            !str_starts_with($student->profile_image, 'data:') &&
-            !str_starts_with($student->profile_image, 'http')
-        ) {
-            Storage::disk('public')->delete($student->profile_image);
-        }
-
-        DB::transaction(function () use ($student) {
-            $targetUser = $student->user;
-            $student->delete();
-            if ($targetUser) {
-                $targetUser->delete();
+        try {
+            $student = Student::with('user')->find($id);
+            if (!$student) {
+                return response()->json([
+                    'message' => 'រកមិនឃើញទិន្នន័យសិស្សនេះទេ',
+                ], 404);
             }
-        });
 
-        Cache::forget('admin_dashboard_stats');
-        Cache::forget('admin_overview_report');
-        if ($userId) {
-            Cache::forget('lms_auth_user_payload_' . $userId);
+            $studentName = trim($student->first_name . ' ' . $student->last_name);
+            $userId = $student->user_id;
+            $oldImage = $student->profile_image;
+
+            $studentIds = array_values(array_unique(array_filter([
+                (int) $student->id,
+                $userId ? (int) $userId : null,
+            ])));
+
+            DB::transaction(function () use ($student, $studentIds, $userId) {
+                // ១. លុបចម្លើយប្រឡង និងប្រវត្តិប្រឡងរបស់សិស្ស (answers -> quiz_attempts)
+                $attemptIds = [];
+                foreach (['quiz_attempts', 'attempts'] as $attTable) {
+                    if (!Schema::hasTable($attTable)) {
+                        continue;
+                    }
+                    if (Schema::hasColumn($attTable, 'student_id')) {
+                        $attemptIds = array_merge(
+                            $attemptIds,
+                            DB::table($attTable)->whereIn('student_id', $studentIds)->pluck('id')->all()
+                        );
+                    }
+                    if ($userId && Schema::hasColumn($attTable, 'user_id')) {
+                        $attemptIds = array_merge(
+                            $attemptIds,
+                            DB::table($attTable)->where('user_id', $userId)->pluck('id')->all()
+                        );
+                    }
+                }
+                $attemptIds = array_values(array_unique($attemptIds));
+
+                foreach (['student_answers', 'quiz_answers', 'attempt_answers', 'answers'] as $ansTable) {
+                    if (!Schema::hasTable($ansTable)) {
+                        continue;
+                    }
+                    if (!empty($attemptIds) && Schema::hasColumn($ansTable, 'attempt_id')) {
+                        DB::table($ansTable)->whereIn('attempt_id', $attemptIds)->delete();
+                    }
+                    if (!empty($attemptIds) && Schema::hasColumn($ansTable, 'quiz_attempt_id')) {
+                        DB::table($ansTable)->whereIn('quiz_attempt_id', $attemptIds)->delete();
+                    }
+                    if (Schema::hasColumn($ansTable, 'student_id')) {
+                        DB::table($ansTable)->whereIn('student_id', $studentIds)->delete();
+                    }
+                }
+
+                if (!empty($attemptIds)) {
+                    foreach (['quiz_attempts', 'attempts'] as $attTable) {
+                        if (Schema::hasTable($attTable)) {
+                            DB::table($attTable)->whereIn('id', $attemptIds)->delete();
+                        }
+                    }
+                }
+
+                // ២. លុបការដាក់កិច្ចការ, ពិន្ទុ, វត្តមាន, ការចុះឈ្មោះ និងវឌ្ឍនភាពមេរៀន
+                $relatedTables = [
+                    'submissions',
+                    'assignment_submissions',
+                    'grades',
+                    'scores',
+                    'attendances',
+                    'attendance_records',
+                    'enrollments',
+                    'lesson_progress',
+                    'lesson_views',
+                ];
+                foreach ($relatedTables as $table) {
+                    if (!Schema::hasTable($table)) {
+                        continue;
+                    }
+                    if (Schema::hasColumn($table, 'student_id')) {
+                        DB::table($table)->whereIn('student_id', $studentIds)->delete();
+                    }
+                    if ($userId && Schema::hasColumn($table, 'user_id')) {
+                        DB::table($table)->where('user_id', $userId)->delete();
+                    }
+                }
+
+                // ៣. លុប Token, ជួរសិស្ស និងជួរ User
+                $targetUser = $student->user;
+                if ($targetUser && method_exists($targetUser, 'tokens')) {
+                    $targetUser->tokens()->delete();
+                }
+
+                $student->delete();
+
+                if ($targetUser) {
+                    $targetUser->delete();
+                }
+            });
+
+            // លុបរូបភាពពី Disk តែក្រោយពេល Database លុបជោគជ័យ
+            if (
+                $oldImage &&
+                !str_starts_with($oldImage, 'data:') &&
+                !str_starts_with($oldImage, 'http')
+            ) {
+                Storage::disk('public')->delete(preg_replace('/^\/?storage\//', '', ltrim($oldImage, '/')));
+            }
+
+            Cache::forget('admin_dashboard_stats');
+            Cache::forget('admin_overview_report');
+            if ($userId) {
+                Cache::forget('lms_auth_user_payload_' . $userId);
+            }
+
+            return response()->json([
+                'message' => "បានលុបគណនីសិស្ស '{$studentName}' ដោយជោគជ័យ",
+            ]);
+        } catch (\Throwable $e) {
+            Log::error('Student delete error: ' . $e->getMessage());
+            return response()->json([
+                'message' => 'មិនអាចលុបគណនីសិស្សនេះបានទេ៖ ' . $e->getMessage(),
+            ], 500);
         }
-
-        return response()->json([
-            'message' => "បានលុបគណនីសិស្ស '{$studentName}' ដោយជោគជ័យ",
-        ]);
     }
 
     public function getEnrollments(Student $student)
@@ -888,6 +985,8 @@ class AdminStudentController extends Controller
             $year = date('Y');
             $nextCodeNum = (int) Student::max('id') + 1;
 
+            $validDeptIds = Department::pluck('id')->map(fn ($id) => (int) $id)->all();
+
             foreach ($request->students as $index => $item) {
                 $cleanEmail = strtolower(trim($item['email']));
 
@@ -946,7 +1045,9 @@ class AdminStudentController extends Controller
                     'date_of_birth' => $this->normalizeDateOfBirth($item['date_of_birth'] ?? null),
                     'email' => $cleanEmail,
                     'phone' => $item['phone'] ?? null,
-                    'department_id' => $item['department_id'] ?? null,
+                    'department_id' => (!empty($item['department_id']) && in_array((int) $item['department_id'], $validDeptIds, true))
+                        ? (int) $item['department_id']
+                        : null,
                     'batch_year' => $item['batch_year'] ?? null,
                     'degree_level' => $item['degree_level'] ?? null,
                     'study_shift' => $studyShift,

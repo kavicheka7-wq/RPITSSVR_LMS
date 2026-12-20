@@ -663,6 +663,7 @@ const ManageStudentsYear1 = () => {
 
   const [showDeleteModal, setShowDeleteModal] = useState(false);
   const [studentToDelete, setStudentToDelete] = useState(null);
+  const [deleteError, setDeleteError] = useState('');
   const [unenrollTarget, setUnenrollTarget] = useState(null);
 
   const [showImportModal, setShowImportModal] = useState(false);
@@ -1401,7 +1402,8 @@ const ManageStudentsYear1 = () => {
     }
   };
 
-  const handleDeleteClick = (student) => {
+ const handleDeleteClick = (student) => {
+    setDeleteError('');
     setStudentToDelete(student);
     setShowDeleteModal(true);
   };
@@ -1410,27 +1412,40 @@ const ManageStudentsYear1 = () => {
     if (!studentToDelete || isDeleting) return;
     const deletedId = studentToDelete.id;
     const deletedName = getStudentFullName(studentToDelete);
-    const previousStudents = [...students];
 
     setIsDeleting(true);
-    setShowDeleteModal(false);
-    setStudentToDelete(null);
-
-    setStudents((prev) => {
-      const newList = prev.filter((s) => s.id !== deletedId);
-      if (page === 1 && !debouncedSearch) {
-        ADMIN_STUDENTS_Y1_MEM_CACHE.students = newList;
-        safeWriteStudentsStorageMulti(
-          [getStudentsY1CacheKey(currentAdminId), CACHE_KEY_LEGACY_STUDENTS],
-          newList,
-          currentAdminId
-        );
-      }
-      return newList;
-    });
+    setDeleteError('');
 
     try {
       await api.delete(`/admin/students/${deletedId}`);
+
+      const newMeta = { ...meta, total: Math.max(0, (meta.total || 1) - 1) };
+      setMeta(newMeta);
+      ADMIN_STUDENTS_Y1_MEM_CACHE.meta = newMeta;
+
+      setStudents((prev) => {
+        const newList = prev.filter((s) => s.id !== deletedId);
+        if (page === 1 && !debouncedSearch) {
+          ADMIN_STUDENTS_Y1_MEM_CACHE.students = newList;
+          safeWriteStudentsStorageMulti(
+            [getStudentsY1CacheKey(currentAdminId), CACHE_KEY_LEGACY_STUDENTS],
+            newList,
+            currentAdminId,
+            newMeta
+          );
+        }
+        return newList;
+      });
+
+      setSelectedStudents((prev) => prev.filter((id) => id !== deletedId));
+
+      try {
+        localStorage.removeItem(getAllStudentsCacheKey(currentAdminId));
+        localStorage.removeItem(CACHE_KEY_SHARED_STUDENTS);
+      } catch {}
+
+      setShowDeleteModal(false);
+      setStudentToDelete(null);
 
       pushLocalNotification({
         titleKm: 'បានលុបគណនីសិស្ស',
@@ -1441,9 +1456,14 @@ const ManageStudentsYear1 = () => {
         link: '/students/year-1',
       });
     } catch (error) {
-      console.error('Failed to delete student:', error);
-      setStudents(previousStudents);
-      ADMIN_STUDENTS_Y1_MEM_CACHE.students = previousStudents;
+      console.error('Failed to delete student:', error.response?.data || error);
+      const errMsg =
+        error.response?.data?.message ||
+        t(
+          'មិនអាចលុបគណនីសិស្សនេះបានទេ សូមពិនិត្យម្ដងទៀត!',
+          'Failed to delete this student account!'
+        );
+      setDeleteError(String(errMsg));
     } finally {
       setIsDeleting(false);
     }
