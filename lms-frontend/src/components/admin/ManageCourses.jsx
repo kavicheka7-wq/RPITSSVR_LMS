@@ -978,39 +978,35 @@ const ManageCourses = () => {
 
     const deletedId = courseToDelete.id;
     const deletedName = courseToDelete.course_name;
-    const previousCourses = [...courses];
-    const previousMeta = { ...meta };
-    const previousCachedCourses = Array.isArray(ADMIN_COURSES_MEM_CACHE.courses)
-      ? [...ADMIN_COURSES_MEM_CACHE.courses]
-      : null;
 
     setIsDeleting(true);
     setDeleteNotice('');
-    setShowDeleteModal(false);
-    setCourseToDelete(null);
-
-    const newMeta = {
-      ...meta,
-      total: Math.max(0, (meta.total || 1) - 1),
-    };
-    setMeta(newMeta);
-
-    setCourses((prev) => {
-      const newList = prev.filter((c) => String(c.id) !== String(deletedId));
-      if (page === 1 && !debouncedSearch) {
-        persistCoursesToAllCaches(currentAdminId, newList, newMeta);
-      } else if (Array.isArray(ADMIN_COURSES_MEM_CACHE.courses)) {
-        const syncedCache = ADMIN_COURSES_MEM_CACHE.courses.filter(
-          (c) => String(c.id) !== String(deletedId)
-        );
-        persistCoursesToAllCaches(currentAdminId, syncedCache, newMeta);
-      }
-      return newList;
-    });
 
     try {
       await api.delete(`/admin/courses/${deletedId}`);
+
+      const newMeta = {
+        ...meta,
+        total: Math.max(0, (meta.total || 1) - 1),
+      };
+      setMeta(newMeta);
+
+      setCourses((prev) => {
+        const newList = prev.filter((c) => String(c.id) !== String(deletedId));
+        if (page === 1 && !debouncedSearch) {
+          persistCoursesToAllCaches(currentAdminId, newList, newMeta);
+        } else if (Array.isArray(ADMIN_COURSES_MEM_CACHE.courses)) {
+          const syncedCache = ADMIN_COURSES_MEM_CACHE.courses.filter(
+            (c) => String(c.id) !== String(deletedId)
+          );
+          persistCoursesToAllCaches(currentAdminId, syncedCache, newMeta);
+        }
+        return newList;
+      });
+
       clearCoursesCache();
+      setShowDeleteModal(false);
+      setCourseToDelete(null);
 
       pushLocalNotification({
         titleKm: 'បានលុបមុខវិជ្ជាចេញពីប្រព័ន្ធ',
@@ -1022,19 +1018,6 @@ const ManageCourses = () => {
       });
     } catch (error) {
       console.error('Delete course error:', error.response?.data || error);
-
-      // ✅ Rollback ទាំង State និង Cache ត្រឡប់មកដូចដើមវិញបើ Server លុបបរាជ័យ
-      setCourses(previousCourses);
-      setMeta(previousMeta);
-      if (page === 1 && !debouncedSearch) {
-        persistCoursesToAllCaches(currentAdminId, previousCourses, previousMeta);
-      } else if (previousCachedCourses) {
-        persistCoursesToAllCaches(
-          currentAdminId,
-          previousCachedCourses,
-          previousMeta
-        );
-      }
 
       const errMsg =
         error.response?.data?.message ||
@@ -1743,24 +1726,6 @@ const ManageCourses = () => {
         )}
       </div>
 
-      {/* ✅ ដាក់នៅត្រង់នេះ (ខាងក្រៅ Modal នៅពីលើប្រអប់ស្វែងរក 7.3) */}
-      {deleteNotice && (
-        <div className="crs-warning-box p-4 bg-rose-50 border border-rose-200 rounded-2xl flex items-center justify-between gap-3 text-rose-600 shadow-sm animate-fadeIn">
-          <div className="flex items-start gap-2.5">
-            <ExclamationCircleIcon className="h-5 w-5 shrink-0 mt-0.5" />
-            <p className="text-xs sm:text-sm font-bold leading-relaxed">
-              {deleteNotice}
-            </p>
-          </div>
-          <button
-            type="button"
-            onClick={() => setDeleteNotice('')}
-            className="p-1 text-rose-500 hover:bg-rose-100 rounded-lg transition-colors cursor-pointer shrink-0"
-          >
-            <XMarkIcon className="h-4 w-4" />
-          </button>
-        </div>
-      )}
 
       {/* ------------------------------------------------------------------ */}
       {/* 7.3. ប្រអប់ស្វែងរកមុខវិជ្ជា (Search Box)                              */}
@@ -2515,7 +2480,8 @@ const ManageCourses = () => {
                 {t('បញ្ជាក់ការលុប', 'Confirm Deletion')}
               </h3>
             </div>
-            <p className="crs-text-secondary text-sm font-medium text-gray-600 mb-6 leading-relaxed">
+
+            <p className="crs-text-secondary text-sm font-medium text-gray-600 mb-4 leading-relaxed">
               {t(
                 'តើលោកអ្នកប្រាកដជាចង់លុបមុខវិជ្ជា',
                 'Are you sure you want to delete course'
@@ -2525,21 +2491,31 @@ const ManageCourses = () => {
                 {courseToDelete?.course_name}
               </span>
               » {t('នេះមែនទេ?', 'this course?')}
-              <br />
-              <br />
-              <span className="crs-warning-box text-rose-500 text-xs font-bold bg-rose-50 p-3 rounded-lg border border-rose-100 block">
+            </p>
+
+            {deleteNotice ? (
+              <div className="crs-warning-box mb-6 p-3.5 bg-rose-50 border border-rose-200 rounded-xl flex items-start gap-2.5 text-rose-600 animate-fadeIn">
+                <ExclamationCircleIcon className="h-5 w-5 shrink-0 mt-0.5" />
+                <p className="text-xs font-bold leading-relaxed">
+                  {deleteNotice}
+                </p>
+              </div>
+            ) : (
+              <div className="crs-warning-box mb-6 text-rose-500 text-xs font-bold bg-rose-50 p-3 rounded-lg border border-rose-100">
                 {t(
                   '* ទិន្នន័យ និងមេរៀនទាំងអស់ដែលជាប់ទាក់ទងនឹងមុខវិជ្ជានេះអាចនឹងបាត់បង់។',
                   '* Data and all lessons related to this course may be lost.'
                 )}
-              </span>
-            </p>
+              </div>
+            )}
+
             <div className="flex justify-end space-x-3">
               <button
                 type="button"
                 onClick={() => {
                   setShowDeleteModal(false);
                   setCourseToDelete(null);
+                  setDeleteNotice('');
                 }}
                 disabled={isDeleting}
                 className="crs-cancel-btn px-5 py-2.5 text-sm font-bold text-gray-700 bg-white border border-gray-200 rounded-xl hover:bg-gray-50 transition-colors cursor-pointer disabled:opacity-50"
@@ -2550,9 +2526,14 @@ const ManageCourses = () => {
                 type="button"
                 onClick={confirmDelete}
                 disabled={isDeleting}
-                className="px-5 py-2.5 text-sm font-bold text-white bg-rose-600 rounded-xl hover:bg-rose-700 transition-colors shadow-md cursor-pointer disabled:opacity-50"
+                className="px-5 py-2.5 text-sm font-bold text-white bg-rose-600 rounded-xl hover:bg-rose-700 transition-colors shadow-md cursor-pointer disabled:opacity-50 inline-flex items-center gap-2"
               >
-                {t('លុបចោល', 'Delete')}
+                {isDeleting && (
+                  <ArrowPathIcon className="h-4 w-4 animate-spin" />
+                )}
+                {isDeleting
+                  ? t('កំពុងលុប...', 'Deleting...')
+                  : t('លុបចោល', 'Delete')}
               </button>
             </div>
           </div>
