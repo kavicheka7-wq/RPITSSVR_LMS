@@ -473,7 +473,7 @@ const ManageCourses = () => {
 
   const [showDeleteModal, setShowDeleteModal] = useState(false);
   const [courseToDelete, setCourseToDelete] = useState(null);
-  const [deleteError, setDeleteError] = useState('');
+  const [deleteNotice, setDeleteNotice] = useState('');
 
   const [showImportModal, setShowImportModal] = useState(false);
   const [importPreview, setImportPreview] = useState([]);
@@ -968,41 +968,49 @@ const ManageCourses = () => {
   };
 
   const handleDeleteClick = (course) => {
-    setDeleteError('');
+    setDeleteNotice('');
     setCourseToDelete(course);
     setShowDeleteModal(true);
   };
 
-  const confirmDelete = async () => {
+ const confirmDelete = async () => {
     if (!courseToDelete || isDeleting) return;
 
     const deletedId = courseToDelete.id;
     const deletedName = courseToDelete.course_name;
+    const previousCourses = [...courses];
+    const previousMeta = { ...meta };
+    const previousCachedCourses = Array.isArray(ADMIN_COURSES_MEM_CACHE.courses)
+      ? [...ADMIN_COURSES_MEM_CACHE.courses]
+      : null;
 
     setIsDeleting(true);
-    setDeleteError('');
+    setDeleteNotice('');
+    setShowDeleteModal(false);
+    setCourseToDelete(null);
+
+    const newMeta = {
+      ...meta,
+      total: Math.max(0, (meta.total || 1) - 1),
+    };
+    setMeta(newMeta);
+
+    setCourses((prev) => {
+      const newList = prev.filter((c) => String(c.id) !== String(deletedId));
+      if (page === 1 && !debouncedSearch) {
+        persistCoursesToAllCaches(currentAdminId, newList, newMeta);
+      } else if (Array.isArray(ADMIN_COURSES_MEM_CACHE.courses)) {
+        const syncedCache = ADMIN_COURSES_MEM_CACHE.courses.filter(
+          (c) => String(c.id) !== String(deletedId)
+        );
+        persistCoursesToAllCaches(currentAdminId, syncedCache, newMeta);
+      }
+      return newList;
+    });
 
     try {
       await api.delete(`/admin/courses/${deletedId}`);
-
-      const newMeta = {
-        ...meta,
-        total: Math.max(0, (meta.total || 1) - 1),
-      };
-      setMeta(newMeta);
-
-      setCourses((prev) => {
-        const newList = prev.filter((c) => String(c.id) !== String(deletedId));
-        if (page === 1 && !debouncedSearch) {
-          persistCoursesToAllCaches(currentAdminId, newList, newMeta);
-        }
-        return newList;
-      });
-
       clearCoursesCache();
-      setShowDeleteModal(false);
-      setCourseToDelete(null);
-      await fetchCourses(true);
 
       pushLocalNotification({
         titleKm: 'បានលុបមុខវិជ្ជាចេញពីប្រព័ន្ធ',
@@ -1014,13 +1022,27 @@ const ManageCourses = () => {
       });
     } catch (error) {
       console.error('Delete course error:', error.response?.data || error);
+
+      // ✅ Rollback ទាំង State និង Cache ត្រឡប់មកដូចដើមវិញបើ Server លុបបរាជ័យ
+      setCourses(previousCourses);
+      setMeta(previousMeta);
+      if (page === 1 && !debouncedSearch) {
+        persistCoursesToAllCaches(currentAdminId, previousCourses, previousMeta);
+      } else if (previousCachedCourses) {
+        persistCoursesToAllCaches(
+          currentAdminId,
+          previousCachedCourses,
+          previousMeta
+        );
+      }
+
       const errMsg =
         error.response?.data?.message ||
         t(
           'មិនអាចលុបមុខវិជ្ជានេះបានទេ សូមពិនិត្យម្ដងទៀត!',
           'Failed to delete this course!'
         );
-      setDeleteError(String(errMsg));
+      setDeleteNotice(String(errMsg));
     } finally {
       setIsDeleting(false);
     }
@@ -1720,6 +1742,25 @@ const ManageCourses = () => {
           </button>
         )}
       </div>
+
+      {/* ✅ ដាក់នៅត្រង់នេះ (ខាងក្រៅ Modal នៅពីលើប្រអប់ស្វែងរក 7.3) */}
+      {deleteNotice && (
+        <div className="crs-warning-box p-4 bg-rose-50 border border-rose-200 rounded-2xl flex items-center justify-between gap-3 text-rose-600 shadow-sm animate-fadeIn">
+          <div className="flex items-start gap-2.5">
+            <ExclamationCircleIcon className="h-5 w-5 shrink-0 mt-0.5" />
+            <p className="text-xs sm:text-sm font-bold leading-relaxed">
+              {deleteNotice}
+            </p>
+          </div>
+          <button
+            type="button"
+            onClick={() => setDeleteNotice('')}
+            className="p-1 text-rose-500 hover:bg-rose-100 rounded-lg transition-colors cursor-pointer shrink-0"
+          >
+            <XMarkIcon className="h-4 w-4" />
+          </button>
+        </div>
+      )}
 
       {/* ------------------------------------------------------------------ */}
       {/* 7.3. ប្រអប់ស្វែងរកមុខវិជ្ជា (Search Box)                              */}

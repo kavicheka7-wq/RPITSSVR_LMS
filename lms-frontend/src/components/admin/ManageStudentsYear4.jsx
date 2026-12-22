@@ -4798,12 +4798,20 @@ const ManageStudentsYear4 = () => {
                 )}
               </span>
             </p>
+           {deleteError && (
+              <div className="std-warning-box mb-5 p-3.5 bg-rose-50 border border-rose-200 rounded-xl flex items-start gap-2.5 text-rose-600">
+                <ExclamationCircleIcon className="h-5 w-5 shrink-0 mt-0.5" />
+                <p className="text-xs font-bold leading-relaxed">{deleteError}</p>
+              </div>
+            )}
+
             <div className="flex justify-end space-x-3">
               <button
                 type="button"
                 onClick={() => {
                   setShowDeleteModal(false);
                   setStudentToDelete(null);
+                  setDeleteError('');
                 }}
                 disabled={isDeleting}
                 className="std-cancel-btn px-5 py-2.5 text-sm font-bold text-gray-700 bg-white border border-gray-200 rounded-xl hover:bg-gray-50 transition-colors cursor-pointer disabled:opacity-50"
@@ -4814,9 +4822,10 @@ const ManageStudentsYear4 = () => {
                 type="button"
                 onClick={confirmDelete}
                 disabled={isDeleting}
-                className="px-5 py-2.5 text-sm font-bold text-white bg-rose-600 rounded-xl hover:bg-rose-700 transition-colors shadow-md cursor-pointer disabled:opacity-50"
+                className="px-5 py-2.5 text-sm font-bold text-white bg-rose-600 rounded-xl hover:bg-rose-700 transition-colors shadow-md cursor-pointer disabled:opacity-50 inline-flex items-center gap-2"
               >
-                {t('លុបចោល', 'Delete')}
+                {isDeleting && <ArrowPathIcon className="h-4 w-4 animate-spin" />}
+                {isDeleting ? t('កំពុងលុប...', 'Deleting...') : t('លុបចោល', 'Delete')}
               </button>
             </div>
           </div>

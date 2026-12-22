@@ -14,7 +14,6 @@ use Illuminate\Support\Facades\Cache;
 use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Hash;
 use Illuminate\Support\Facades\Log;
-use Illuminate\Support\Facades\Schema;
 use Illuminate\Validation\Rule;
 use Illuminate\Validation\ValidationException;
 
@@ -188,6 +187,7 @@ class CourseController extends Controller
                 $matchedTeacherIds = Teacher::where('first_name', 'like', "%{$search}%")
                     ->orWhere('last_name', 'like', "%{$search}%")
                     ->orWhere(DB::raw("CONCAT(first_name, ' ', last_name)"), 'like', "%{$search}%")
+                    ->orWhere(DB::raw("CONCAT(last_name, ' ', first_name)"), 'like', "%{$search}%")
                     ->get(['id', 'user_id']);
 
                 $tIds = $matchedTeacherIds->pluck('id')
@@ -281,6 +281,9 @@ class CourseController extends Controller
             Cache::forget('admin_dashboard_stats');
             Cache::forget('admin_overview_report');
             Cache::forget('admin_course_stats');
+            if ($course->teacher_id) {
+                Cache::forget('teacher_dashboard_v2_' . $course->teacher_id);
+            }
 
             return response()->json([
                 'message' => 'បានបង្កើតមុខវិជ្ជាដោយជោគជ័យ',
@@ -351,6 +354,8 @@ class CourseController extends Controller
                 ]);
             }
 
+            $oldTeacherId = $course->teacher_id;
+
             $validated['course_code'] = trim($validated['course_code']);
             $validated['course_name'] = trim($validated['course_name']);
             $validated['teacher_id'] = $resolvedTeacherId;
@@ -360,6 +365,12 @@ class CourseController extends Controller
             Cache::forget('admin_dashboard_stats');
             Cache::forget('admin_overview_report');
             Cache::forget('admin_course_stats');
+            if ($oldTeacherId) {
+                Cache::forget('teacher_dashboard_v2_' . $oldTeacherId);
+            }
+            if ($course->teacher_id && $course->teacher_id !== $oldTeacherId) {
+                Cache::forget('teacher_dashboard_v2_' . $course->teacher_id);
+            }
 
             $freshCourse = $course->fresh(['department:id,department_name']);
             $this->attachTeacherDetailsToCollection([$freshCourse]);
@@ -395,139 +406,25 @@ class CourseController extends Controller
                 ], 404);
             }
 
-            $courseName = $course->course_name;
             $courseId = $course->id;
+            $courseName = $course->course_name;
             $teacherId = $course->teacher_id;
 
-            DB::transaction(function () use ($course, $courseId) {
-                // ១. លុបកិច្ចការ និងការដាក់កិច្ចការរបស់សិស្ស (submissions -> assignments)
-                if (Schema::hasTable('assignments') && Schema::hasColumn('assignments', 'course_id')) {
-                    $assignmentIds = DB::table('assignments')
-                        ->where('course_id', $courseId)
-                        ->pluck('id')
-                        ->all();
+            // ✅ ឆែកលឿនដូច DepartmentController៖ បើមុខវិជ្ជាមានទិន្នន័យសិក្សាជាប់ មិនអនុញ្ញាតឱ្យលុបទេ
+            $hasRelatedData = DB::table('enrollments')->where('course_id', $courseId)->exists()
+                || DB::table('lessons')->where('course_id', $courseId)->exists()
+                || DB::table('assignments')->where('course_id', $courseId)->exists()
+                || DB::table('quizzes')->where('course_id', $courseId)->exists()
+                || DB::table('attendances')->where('course_id', $courseId)->exists()
+                || DB::table('grades')->where('course_id', $courseId)->exists();
 
-                    if (!empty($assignmentIds)) {
-                        foreach (['submissions', 'assignment_submissions'] as $subTable) {
-                            if (Schema::hasTable($subTable) && Schema::hasColumn($subTable, 'assignment_id')) {
-                                DB::table($subTable)->whereIn('assignment_id', $assignmentIds)->delete();
-                            }
-                        }
-                        DB::table('assignments')->whereIn('id', $assignmentIds)->delete();
-                    }
-                }
+            if ($hasRelatedData) {
+                return response()->json([
+                    'message' => 'មិនអាចលុបមុខវិជ្ជាដែលមានសិស្សចុះឈ្មោះ មេរៀន កិច្ចការ ឬពិន្ទុបានទេ',
+                ], 400);
+            }
 
-                // ២. លុបកម្រងសំណួរតាមលំដាប់ (answers -> options -> attempts -> questions -> quizzes)
-                if (Schema::hasTable('quizzes') && Schema::hasColumn('quizzes', 'course_id')) {
-                    $quizIds = DB::table('quizzes')
-                        ->where('course_id', $courseId)
-                        ->pluck('id')
-                        ->all();
-
-                    if (!empty($quizIds)) {
-                        $questionIds = [];
-                        foreach (['questions', 'quiz_questions'] as $qTable) {
-                            if (Schema::hasTable($qTable) && Schema::hasColumn($qTable, 'quiz_id')) {
-                                $questionIds = array_merge(
-                                    $questionIds,
-                                    DB::table($qTable)->whereIn('quiz_id', $quizIds)->pluck('id')->all()
-                                );
-                            }
-                        }
-
-                        $attemptIds = [];
-                        foreach (['quiz_attempts', 'attempts'] as $aTable) {
-                            if (Schema::hasTable($aTable) && Schema::hasColumn($aTable, 'quiz_id')) {
-                                $attemptIds = array_merge(
-                                    $attemptIds,
-                                    DB::table($aTable)->whereIn('quiz_id', $quizIds)->pluck('id')->all()
-                                );
-                            }
-                        }
-
-                        // លុបចម្លើយសិស្ស (student_answers / quiz_answers / answers)
-                        foreach (['student_answers', 'quiz_answers', 'attempt_answers', 'answers'] as $ansTable) {
-                            if (!Schema::hasTable($ansTable)) {
-                                continue;
-                            }
-                            if (!empty($attemptIds) && Schema::hasColumn($ansTable, 'attempt_id')) {
-                                DB::table($ansTable)->whereIn('attempt_id', $attemptIds)->delete();
-                            }
-                            if (!empty($attemptIds) && Schema::hasColumn($ansTable, 'quiz_attempt_id')) {
-                                DB::table($ansTable)->whereIn('quiz_attempt_id', $attemptIds)->delete();
-                            }
-                            if (!empty($questionIds) && Schema::hasColumn($ansTable, 'question_id')) {
-                                DB::table($ansTable)->whereIn('question_id', $questionIds)->delete();
-                            }
-                        }
-
-                        // លុបជម្រើសចម្លើយ (options / question_options)
-                        if (!empty($questionIds)) {
-                            foreach (['options', 'question_options', 'quiz_options'] as $optTable) {
-                                if (Schema::hasTable($optTable) && Schema::hasColumn($optTable, 'question_id')) {
-                                    DB::table($optTable)->whereIn('question_id', $questionIds)->delete();
-                                }
-                            }
-                        }
-
-                        // លុបប្រវត្តិប្រឡងរបស់សិស្ស
-                        foreach (['quiz_attempts', 'attempts'] as $aTable) {
-                            if (Schema::hasTable($aTable) && Schema::hasColumn($aTable, 'quiz_id')) {
-                                DB::table($aTable)->whereIn('quiz_id', $quizIds)->delete();
-                            }
-                        }
-
-                        // លុបសំណួរ
-                        foreach (['questions', 'quiz_questions'] as $qTable) {
-                            if (Schema::hasTable($qTable) && Schema::hasColumn($qTable, 'quiz_id')) {
-                                DB::table($qTable)->whereIn('quiz_id', $quizIds)->delete();
-                            }
-                        }
-
-                        DB::table('quizzes')->whereIn('id', $quizIds)->delete();
-                    }
-                }
-
-                // ៣. លុបមេរៀន និងឯកសារភ្ជាប់មេរៀន
-                if (Schema::hasTable('lessons') && Schema::hasColumn('lessons', 'course_id')) {
-                    $lessonIds = DB::table('lessons')
-                        ->where('course_id', $courseId)
-                        ->pluck('id')
-                        ->all();
-
-                    if (!empty($lessonIds)) {
-                        foreach (['lesson_files', 'lesson_materials', 'lesson_progress', 'lesson_views'] as $lfTable) {
-                            if (Schema::hasTable($lfTable) && Schema::hasColumn($lfTable, 'lesson_id')) {
-                                DB::table($lfTable)->whereIn('lesson_id', $lessonIds)->delete();
-                            }
-                        }
-                        DB::table('lessons')->whereIn('id', $lessonIds)->delete();
-                    }
-                }
-
-                // ៤. លុបទិន្នន័យតារាងពាក់ព័ន្ធផ្ទាល់នឹង course_id
-                $directTables = [
-                    'enrollments',
-                    'attendances',
-                    'attendance_records',
-                    'grades',
-                    'scores',
-                    'schedules',
-                    'announcements',
-                    'course_materials',
-                    'materials',
-                    'forums',
-                    'discussions',
-                ];
-                foreach ($directTables as $table) {
-                    if (Schema::hasTable($table) && Schema::hasColumn($table, 'course_id')) {
-                        DB::table($table)->where('course_id', $courseId)->delete();
-                    }
-                }
-
-                // ៥. លុបមុខវិជ្ជា
-                $course->delete();
-            });
+            $course->delete();
 
             Cache::forget('admin_dashboard_stats');
             Cache::forget('admin_overview_report');
@@ -539,10 +436,15 @@ class CourseController extends Controller
             return response()->json([
                 'message' => "បានលុបមុខវិជ្ជា '{$courseName}' ដោយជោគជ័យ",
             ]);
+        } catch (\Illuminate\Database\QueryException $e) {
+            Log::error('Course delete constraint error: ' . $e->getMessage());
+            return response()->json([
+                'message' => 'មិនអាចលុបមុខវិជ្ជានេះបានទេ ដោយសារនៅជាប់ទិន្នន័យពាក់ព័ន្ធក្នុងប្រព័ន្ធ',
+            ], 400);
         } catch (\Throwable $e) {
             Log::error('Course delete error: ' . $e->getMessage());
             return response()->json([
-                'message' => 'មិនអាចលុបមុខវិជ្ជានេះបានទេ៖ ' . $e->getMessage(),
+                'message' => 'មានបញ្ហាក្នុងការលុបមុខវិជ្ជា',
             ], 500);
         }
     }
