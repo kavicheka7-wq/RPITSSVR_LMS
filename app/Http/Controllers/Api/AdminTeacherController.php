@@ -233,6 +233,7 @@ class AdminTeacherController extends Controller
                 $q->where('first_name', 'like', "%{$search}%")
                   ->orWhere('last_name', 'like', "%{$search}%")
                   ->orWhere(DB::raw("CONCAT(first_name, ' ', last_name)"), 'like', "%{$search}%")
+                  ->orWhere(DB::raw("CONCAT(last_name, ' ', first_name)"), 'like', "%{$search}%")
                   ->orWhere('teacher_code', 'like', "%{$search}%")
                   ->orWhere('email', 'like', "%{$search}%")
                   ->orWhere('phone', 'like', "%{$search}%")
@@ -511,10 +512,10 @@ class AdminTeacherController extends Controller
         $oldImage = $teacher->profile_image;
 
         try {
-            DB::transaction(function () use ($teacher, $userId) {
+            DB::transaction(function () use ($teacher) {
                 $targetUser = $teacher->user;
 
-                if ($userId && method_exists($targetUser, 'tokens')) {
+                if ($targetUser && method_exists($targetUser, 'tokens')) {
                     $targetUser->tokens()->delete();
                 }
 
@@ -527,7 +528,7 @@ class AdminTeacherController extends Controller
         } catch (\Illuminate\Database\QueryException $e) {
             return response()->json([
                 'message' => 'មិនអាចលុបគ្រូបង្រៀននេះបានទេ ដោយសារគណនីនេះនៅមានទិន្នន័យពាក់ព័ន្ធក្នុងប្រព័ន្ធ (មេរៀន កិច្ចការ ឬវត្តមាន)។ លោកអ្នកអាចប្ដូរស្ថានភាពទៅជា «អសកម្ម» ជំនួសវិញបាន។',
-                'error_detail' => $e->getMessage(),
+                ...(config('app.debug') ? ['error_detail' => $e->getMessage()] : []),
             ], 409);
         }
 

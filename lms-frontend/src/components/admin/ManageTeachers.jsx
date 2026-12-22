@@ -1113,7 +1113,7 @@ const ManageTeachers = () => {
     setShowDeleteModal(true);
   };
 
-  const confirmDelete = async () => {
+ const confirmDelete = async () => {
     if (!teacherToDelete || isDeleting) return;
 
     const deletedId = teacherToDelete.id;
@@ -1130,12 +1130,23 @@ const ManageTeachers = () => {
       ADMIN_TEACHERS_MEM_CACHE.meta = newMeta;
 
       setTeachers((prev) => {
-        const newList = prev.filter((item) => item.id !== deletedId);
+        const newList = prev.filter((item) => String(item.id) !== String(deletedId));
         if (page === 1 && !debouncedSearch) {
           ADMIN_TEACHERS_MEM_CACHE.teachers = newList;
           safeWriteTeachersStorageMulti(
             [getTeachersCacheKey(currentAdminId), CACHE_KEY_SHARED_TEACHERS],
             newList,
+            currentAdminId,
+            newMeta
+          );
+        } else if (Array.isArray(ADMIN_TEACHERS_MEM_CACHE.teachers)) {
+          const syncedCache = ADMIN_TEACHERS_MEM_CACHE.teachers.filter(
+            (item) => String(item.id) !== String(deletedId)
+          );
+          ADMIN_TEACHERS_MEM_CACHE.teachers = syncedCache;
+          safeWriteTeachersStorageMulti(
+            [getTeachersCacheKey(currentAdminId), CACHE_KEY_SHARED_TEACHERS],
+            syncedCache,
             currentAdminId,
             newMeta
           );
@@ -2986,7 +2997,8 @@ const ManageTeachers = () => {
                 {t('បញ្ជាក់ការលុប', 'Confirm Deletion')}
               </h3>
             </div>
-            <p className="tch-text-secondary text-sm font-medium text-gray-600 mb-6 leading-relaxed">
+
+            <p className="tch-text-secondary text-sm font-medium text-gray-600 mb-4 leading-relaxed">
               {t(
                 'តើលោកអ្នកប្រាកដជាចង់លុបគណនីគ្រូបង្រៀនឈ្មោះ',
                 'Are you sure you want to delete teacher'
@@ -2996,21 +3008,31 @@ const ManageTeachers = () => {
                 {getTeacherFullName(teacherToDelete)}
               </span>
               » {t('នេះមែនទេ?', 'this teacher?')}
-              <br />
-              <br />
-              <span className="tch-warning-box text-rose-500 text-xs font-bold bg-rose-50 p-3 rounded-lg border border-rose-100 block">
+            </p>
+
+            {deleteError ? (
+              <div className="tch-warning-box mb-6 p-3.5 bg-rose-50 border border-rose-200 rounded-xl flex items-start gap-2.5 text-rose-600 animate-fadeIn">
+                <ExclamationCircleIcon className="h-5 w-5 shrink-0 mt-0.5" />
+                <p className="text-xs font-bold leading-relaxed">
+                  {deleteError}
+                </p>
+              </div>
+            ) : (
+              <div className="tch-warning-box mb-6 text-rose-500 text-xs font-bold bg-rose-50 p-3 rounded-lg border border-rose-100">
                 {t(
                   '* ទិន្នន័យ និងប្រវត្តិរបស់គ្រូបង្រៀននេះអាចនឹងបាត់បង់ពីប្រព័ន្ធ។',
                   '* Data and history of this teacher may be lost from the system.'
                 )}
-              </span>
-            </p>
+              </div>
+            )}
+
             <div className="flex justify-end space-x-3">
               <button
                 type="button"
                 onClick={() => {
                   setShowDeleteModal(false);
                   setTeacherToDelete(null);
+                  setDeleteError('');
                 }}
                 disabled={isDeleting}
                 className="tch-cancel-btn px-5 py-2.5 text-sm font-bold text-gray-700 bg-white border border-gray-200 rounded-xl hover:bg-gray-50 transition-colors cursor-pointer disabled:opacity-50"
@@ -3021,9 +3043,14 @@ const ManageTeachers = () => {
                 type="button"
                 onClick={confirmDelete}
                 disabled={isDeleting}
-                className="px-5 py-2.5 text-sm font-bold text-white bg-rose-600 rounded-xl hover:bg-rose-700 transition-colors shadow-md cursor-pointer disabled:opacity-50"
+                className="px-5 py-2.5 text-sm font-bold text-white bg-rose-600 rounded-xl hover:bg-rose-700 transition-colors shadow-md cursor-pointer disabled:opacity-50 inline-flex items-center gap-2"
               >
-                {t('លុបចោល', 'Delete')}
+                {isDeleting && (
+                  <ArrowPathIcon className="h-4 w-4 animate-spin" />
+                )}
+                {isDeleting
+                  ? t('កំពុងលុប...', 'Deleting...')
+                  : t('លុបចោល', 'Delete')}
               </button>
             </div>
           </div>
