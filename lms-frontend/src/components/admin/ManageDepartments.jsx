@@ -206,6 +206,7 @@ const ManageDepartments = () => {
   const [isSubmitting, setIsSubmitting] = useState(false);
   const [isDeleting, setIsDeleting] = useState(false);
   const [formError, setFormError] = useState('');
+  const [deleteError, setDeleteError] = useState('');
   const [formData, setFormData] = useState({
     name: '',
     description: '',
@@ -394,6 +395,7 @@ const ManageDepartments = () => {
   };
 
   const handleDeleteClick = (dept) => {
+    setDeleteError('');
     setSelectedDepartment(dept);
     setShowDeleteModal(true);
   };
@@ -403,22 +405,23 @@ const ManageDepartments = () => {
 
     const deletedId = selectedDepartment.id;
     const deletedName = getDepartmentDisplayName(selectedDepartment);
-    const previousDepartments = [...departments];
 
     setIsDeleting(true);
-    setShowDeleteModal(false);
-    setSelectedDepartment(null);
-
-    setDepartments((prev) => {
-      const newList = prev.filter((d) => d.id !== deletedId);
-      ADMIN_DEPTS_MEM_CACHE.departments = newList;
-      safeSaveDeptsStorage(currentAdminId, newList);
-      return newList;
-    });
+    setDeleteError('');
 
     try {
       await api.delete(`${deptApiBase}/${deletedId}`);
+
+      setDepartments((prev) => {
+        const newList = prev.filter((d) => String(d.id) !== String(deletedId));
+        ADMIN_DEPTS_MEM_CACHE.departments = newList;
+        safeSaveDeptsStorage(currentAdminId, newList);
+        return newList;
+      });
+
       clearDepartmentsCache();
+      setShowDeleteModal(false);
+      setSelectedDepartment(null);
 
       pushLocalNotification({
         titleKm: 'បានលុបដេប៉ាតឺម៉ង់',
@@ -429,10 +432,14 @@ const ManageDepartments = () => {
         link: '/departments',
       });
     } catch (error) {
-      console.error('Error deleting department:', error);
-      setDepartments(previousDepartments);
-      ADMIN_DEPTS_MEM_CACHE.departments = previousDepartments;
-      safeSaveDeptsStorage(currentAdminId, previousDepartments);
+      console.error('Error deleting department:', error.response?.data || error);
+      const errMsg =
+        error.response?.data?.message ||
+        t(
+          'មិនអាចលុបដេប៉ាតឺម៉ង់នេះបានទេ សូមពិនិត្យម្ដងទៀត!',
+          'Failed to delete this department!'
+        );
+      setDeleteError(String(errMsg));
     } finally {
       setIsDeleting(false);
     }
@@ -844,7 +851,7 @@ const ManageDepartments = () => {
         </div>
       )}
 
-      {/* ------------------------------------------------------------------ */}
+     {/* ------------------------------------------------------------------ */}
       {/* 5. MODAL - 2: Delete Confirmation (Bottom Sheet on Phone)          */}
       {/* ------------------------------------------------------------------ */}
       {showDeleteModal && (
@@ -858,7 +865,8 @@ const ManageDepartments = () => {
                 {t('បញ្ជាក់ការលុប', 'Confirm Deletion')}
               </h3>
             </div>
-            <p className="dept-text-secondary text-sm font-medium text-gray-600 mb-6 leading-relaxed">
+
+            <p className="dept-text-secondary text-sm font-medium text-gray-600 mb-4 leading-relaxed">
               {t(
                 'តើលោកគ្រូ/អ្នកគ្រូប្រាកដជាចង់លុបដេប៉ាតឺម៉ង់',
                 'Are you sure you want to delete department'
@@ -868,21 +876,31 @@ const ManageDepartments = () => {
                 {getDepartmentDisplayName(selectedDepartment)}
               </span>
               » {t('នេះមែនទេ?', 'this department?')}
-              <br />
-              <br />
-              <span className="dept-warning-box text-rose-500 text-xs font-bold bg-rose-50 p-3 rounded-lg border border-rose-100 block">
+            </p>
+
+            {deleteError ? (
+              <div className="dept-warning-box mb-6 p-3.5 bg-rose-50 border border-rose-200 rounded-xl flex items-start gap-2.5 text-rose-600 animate-fadeIn">
+                <ExclamationCircleIcon className="h-5 w-5 shrink-0 mt-0.5" />
+                <p className="text-xs font-bold leading-relaxed">
+                  {deleteError}
+                </p>
+              </div>
+            ) : (
+              <div className="dept-warning-box mb-6 text-rose-500 text-xs font-bold bg-rose-50 p-3 rounded-lg border border-rose-100">
                 {t(
                   '* ការលុបនេះអាចប៉ះពាល់ដល់ទិន្នន័យគ្រូ សិស្ស និងមុខវិជ្ជាដែលពាក់ព័ន្ធ។',
                   '* Deleting this will affect associated teachers, students, and courses.'
                 )}
-              </span>
-            </p>
+              </div>
+            )}
+
             <div className="flex justify-end space-x-3">
               <button
                 type="button"
                 onClick={() => {
                   setShowDeleteModal(false);
                   setSelectedDepartment(null);
+                  setDeleteError('');
                 }}
                 disabled={isDeleting}
                 className="dept-cancel-btn px-5 py-2.5 text-sm font-bold text-gray-700 bg-white border border-gray-200 rounded-xl hover:bg-gray-50 transition-colors cursor-pointer disabled:opacity-50"
@@ -893,15 +911,20 @@ const ManageDepartments = () => {
                 type="button"
                 onClick={confirmDelete}
                 disabled={isDeleting}
-                className="px-5 py-2.5 text-sm font-bold text-white bg-rose-600 rounded-xl hover:bg-rose-700 transition-colors shadow-md cursor-pointer disabled:opacity-50"
+                className="px-5 py-2.5 text-sm font-bold text-white bg-rose-600 rounded-xl hover:bg-rose-700 transition-colors shadow-md cursor-pointer disabled:opacity-50 inline-flex items-center gap-2"
               >
-                {t('លុបចោល', 'Delete')}
+                {isDeleting && (
+                  <ArrowPathIcon className="h-4 w-4 animate-spin" />
+                )}
+                {isDeleting
+                  ? t('កំពុងលុប...', 'Deleting...')
+                  : t('លុបចោល', 'Delete')}
               </button>
             </div>
           </div>
         </div>
       )}
-
+      
       {/* ✅ CSS សម្រាប់កំណត់ពណ៌ទម្រង់យប់ (Dark Mode) */}
       <style>{`
         html.dark .dept-page-bg {
