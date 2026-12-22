@@ -612,7 +612,7 @@ class AdminStudentController extends Controller
                 ], 404);
             }
 
-            $studentName = trim($student->first_name . ' ' . $student->last_name);
+            $studentName = trim($student->last_name . ' ' . $student->first_name);
             $userId = $student->user_id;
             $oldImage = $student->profile_image;
 
@@ -986,7 +986,7 @@ class AdminStudentController extends Controller
             $nextCodeNum = (int) Student::max('id') + 1;
 
             $validDeptIds = Department::pluck('id')->map(fn ($id) => (int) $id)->all();
-
+            $hashedPasswords = [];
             foreach ($request->students as $index => $item) {
                 $cleanEmail = strtolower(trim($item['email']));
 
@@ -1001,7 +1001,10 @@ class AdminStudentController extends Controller
 
                 $existingEmailsMap[$cleanEmail] = true;
 
-                $password = !empty($item['password']) ? $item['password'] : '12345678';
+               $password = !empty($item['password']) ? (string) $item['password'] : '12345678';
+                if (!isset($hashedPasswords[$password])) {
+                    $hashedPasswords[$password] = Hash::make($password);
+                }
                 $gender = in_array($item['gender'] ?? '', ['Male', 'Female', 'Other']) ? $item['gender'] : 'Male';
                 $studyShift = in_array($item['study_shift'] ?? '', ['Monday-Friday', 'Saturday-Sunday'])
                     ? $item['study_shift']
@@ -1015,7 +1018,7 @@ class AdminStudentController extends Controller
                     'first_name' => $cleanFirst,
                     'last_name' => $cleanLast,
                     'email' => $cleanEmail,
-                    'password' => Hash::make($password),
+                    'password' => $hashedPasswords[$password],
                     'phone' => $item['phone'] ?? null,
                     'gender' => $gender,
                     'status' => $status,

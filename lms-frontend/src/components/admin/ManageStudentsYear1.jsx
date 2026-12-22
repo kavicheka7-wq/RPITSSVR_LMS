@@ -330,22 +330,53 @@ const DEPT_CARD_THEMES = [
 ];
 
 // ✅ អនុគមន៍បម្លែងគ្រប់ទម្រង់ថ្ងៃខែឆ្នាំ (30-04-2005, 30/04/2005, លេខខ្មែរ, ឬលេខ Excel) ទៅជា YYYY-MM-DD
+const KHMER_MONTHS_MAP = {
+  'មករា': 1, 'កុម្ភៈ': 2, 'កុម្ភះ': 2, 'មីនា': 3, 'មេសា': 4,
+  'ឧសភា': 5, 'មិថុនា': 6, 'កក្កដា': 7, 'សីហា': 8,
+  'កញ្ញា': 9, 'តុលា': 10, 'វិច្ឆិកា': 11, 'ធ្នូ': 12,
+};
+
+const isValidCalendarDate = (year, month, day) => {
+  if (year < 1900 || year > 2100 || month < 1 || month > 12 || day < 1 || day > 31) {
+    return false;
+  }
+  const d = new Date(Date.UTC(year, month - 1, day));
+  return (
+    d.getUTCFullYear() === year &&
+    d.getUTCMonth() === month - 1 &&
+    d.getUTCDate() === day
+  );
+};
+
 const formatDateOnly = (dateVal) => {
   if (dateVal === null || dateVal === undefined || dateVal === '') return '';
-  let str = String(dateVal).trim().replace(/^'+/, '');
-  if (!str || str === '-' || str.toLowerCase() === 'null') return '';
+  let str = String(dateVal).trim().replace(/^'+/, '').replace(/\u200B/g, ' ');
+  if (!str || str === '-' || str.toLowerCase() === 'null' || str.toLowerCase() === 'n/a') {
+    return '';
+  }
 
+  // ១. បម្លែងលេខខ្មែរ -> លេខអារ៉ាប់
   const khmerDigits = ['០', '១', '២', '៣', '៤', '៥', '៦', '៧', '៨', '៩'];
   khmerDigits.forEach((kd, idx) => {
     str = str.replace(new RegExp(kd, 'g'), String(idx));
   });
 
+  // ២. បម្លែងឈ្មោះខែខ្មែរ និងកាត់ពាក្យ «ថ្ងៃទី/ខែ/ឆ្នាំ»
+  str = str.replace(/(ថ្ងៃទី|ថ្ងៃ|ខែ|ឆ្នាំ)/g, ' ');
+  Object.entries(KHMER_MONTHS_MAP).forEach(([khMonth, num]) => {
+    if (str.includes(khMonth)) {
+      str = str.replace(new RegExp(khMonth, 'g'), `-${num}-`);
+    }
+  });
+  str = str.replace(/\s+/g, ' ').replace(/\s*-\s*/g, '-').trim();
+
   if (str.includes('T')) {
     str = str.split('T')[0];
-  } else if (str.includes(' ') && /^\d{4}-\d{2}-\d{2}\s/.test(str)) {
+  } else if (str.includes(' ') && /^\d{4}-\d{1,2}-\d{1,2}\s/.test(str)) {
     str = str.split(' ')[0];
   }
 
+  // ៣. លេខ Serial របស់ Excel
   if (/^\d+(\.\d+)?$/.test(str)) {
     const serial = Number(str);
     if (serial > 1000 && serial < 100000) {
@@ -355,24 +386,40 @@ const formatDateOnly = (dateVal) => {
         return d.toISOString().slice(0, 10);
       }
     }
+    return '';
   }
 
-  const dmyMatch = str.match(/^(\d{1,2})[\/\-\.\s](\d{1,2})[\/\-\.\s](\d{4})$/);
+  // ៤. ទម្រង់ YYYY-MM-DD
+  const ymdMatch = str.match(/^(\d{4})[\/\-\.\s]+(\d{1,2})[\/\-\.\s]+(\d{1,2})$/);
+  if (ymdMatch) {
+    const year = parseInt(ymdMatch[1], 10);
+    const month = parseInt(ymdMatch[2], 10);
+    const day = parseInt(ymdMatch[3], 10);
+    if (isValidCalendarDate(year, month, day)) {
+      return `${year}-${String(month).padStart(2, '0')}-${String(day).padStart(2, '0')}`;
+    }
+    return '';
+  }
+
+  // ៥. ទម្រង់ DD-MM-YYYY ឬ DD-MM-YY (ឧ. 1-2-2000 ឬ 1/2/00)
+  const dmyMatch = str.match(/^(\d{1,2})[\/\-\.\s]+(\d{1,2})[\/\-\.\s]+(\d{2,4})$/);
   if (dmyMatch) {
     const first = parseInt(dmyMatch[1], 10);
     const second = parseInt(dmyMatch[2], 10);
-    const year = dmyMatch[3];
+    let year = parseInt(dmyMatch[3], 10);
+    if (dmyMatch[3].length === 2) {
+      const currentTwoDigit = new Date().getFullYear() % 100;
+      year = year <= currentTwoDigit ? 2000 + year : 1900 + year;
+    }
     const day = second > 12 && first <= 12 ? second : first;
     const month = second > 12 && first <= 12 ? first : second;
-    return `${year}-${String(month).padStart(2, '0')}-${String(day).padStart(2, '0')}`;
+    if (isValidCalendarDate(year, month, day)) {
+      return `${year}-${String(month).padStart(2, '0')}-${String(day).padStart(2, '0')}`;
+    }
+    return '';
   }
 
-  const ymdMatch = str.match(/^(\d{4})[\/\-\.\s](\d{1,2})[\/\-\.\s](\d{1,2})$/);
-  if (ymdMatch) {
-    return `${ymdMatch[1]}-${String(ymdMatch[2]).padStart(2, '0')}-${String(ymdMatch[3]).padStart(2, '0')}`;
-  }
-
-  return str;
+  return '';
 };
 
 const getStudentFullName = (person) => {
@@ -380,6 +427,32 @@ const getStudentFullName = (person) => {
   const full = `${person.last_name || ''} ${person.first_name || ''}`.trim();
   if (full) return full;
   return person.full_name || person.name || '';
+};
+
+const resolveKhmerNameParts = (rawLast, rawFirst, rawFull = '') => {
+  const clean = (v) => String(v || '').replace(/\u200B/g, ' ').trim();
+  const last = clean(rawLast);
+  const first = clean(rawFirst);
+  const full = clean(rawFull);
+
+  // បើបំពេញគ្រប់ទាំង ២ ប្រអប់ រក្សាតាមដើម (នាមត្រកូល + នាមខ្លួន)
+  if (last && first) {
+    return { last_name: last, first_name: first };
+  }
+
+  // បើបំពេញជាឈ្មោះពេញក្នុងប្រអប់តែមួយ (ឧ. "សុខ ដារា" ឬ "សុខ​ដារា")
+  const combined = full || last || first;
+  if (!combined) return { last_name: '', first_name: '' };
+
+  const parts = combined.split(/\s+/).filter(Boolean);
+  if (parts.length >= 2) {
+    return {
+      last_name: parts[0],
+      first_name: parts.slice(1).join(' '),
+    };
+  }
+
+  return { last_name: last || combined, first_name: first };
 };
 
 const getDepartmentDisplayName = (deptObjOrName) => {
@@ -1267,7 +1340,7 @@ const ManageStudentsYear1 = () => {
     const finalDepartmentId =
       formData.department_id ||
       (selectedDepartment !== 'all' ? selectedDepartment : '');
-    const fullName = `${formData.first_name || ''} ${formData.last_name || ''}`.trim();
+    const fullName = getStudentFullName(formData);
 
     setIsSubmitting(true);
     try {
@@ -2071,7 +2144,7 @@ const ManageStudentsYear1 = () => {
       'កម្រិតសិក្សា': 'បរិញ្ញាបត្រ',
       'វេនសិក្សា': defaultShiftKm,
       'អាសយដ្ឋាន': '',
-      'ថ្ងៃខែឆ្នាំកំណើត': '',
+      'ថ្ងៃខែឆ្នាំកំណើត (ថ្ងៃ-ខែ-ឆ្នាំ)': '',
       'ពាក្យសម្ងាត់': '',
     });
 
@@ -2129,23 +2202,38 @@ const ManageStudentsYear1 = () => {
     return found ? found.id : null;
   };
 
-  const normalizeHeaderKey = (key) => {
+ const normalizeHeaderKey = (key) => {
     const k = key.toString().trim().toLowerCase();
-    if (k.includes('first') || k.includes('នាមខ្លួន')) return 'first_name';
-    if (k.includes('last') || k.includes('នាមត្រកូល')) return 'last_name';
-    if (k.includes('email') || k.includes('អ៊ីមែល')) return 'email';
-    if (k.includes('phone') || k.includes('ទូរស័ព្ទ')) return 'phone';
-    if (k.includes('code') || k.includes('អត្តលេខ')) return 'student_code';
-    if (k.includes('gender') || k.includes('ភេទ')) return 'gender';
-    if (k.includes('department') || k.includes('ដេប៉ាតឺម៉ង់'))
+    // ✅ ឆែក «ថ្ងៃខែឆ្នាំកំណើត» មុន «ឆ្នាំសិក្សា»
+    if (k.includes('birth') || k.includes('កំណើត') || k.includes('dob'))
+      return 'date_of_birth';
+    if (
+      k.includes('department') ||
+      k.includes('ដេប៉ាតឺម៉ង់') ||
+      k.includes('ជំនាញ')
+    )
       return 'department';
+    if (k.includes('first') || k.includes('នាមខ្លួន')) return 'first_name';
+    if (k.includes('last') || k.includes('នាមត្រកូល') || k.includes('គោត្តនាម'))
+      return 'last_name';
+    if (k.includes('full') || k.includes('ឈ្មោះ') || k.includes('name'))
+      return 'full_name';
+    if (
+      k.includes('email') ||
+      k.includes('អ៊ីមែល') ||
+      k.includes('អ៊ីម៉ែល') ||
+      k.includes('អីមែល')
+    )
+      return 'email';
+    if (k.includes('phone') || k.includes('ទូរស័ព្ទ')) return 'phone';
+    if (k.includes('code') || k.includes('អត្តលេខ') || k.includes('លេខកូដ'))
+      return 'student_code';
+    if (k.includes('gender') || k.includes('ភេទ')) return 'gender';
     if (k.includes('batch') || k.includes('ជំនាន់') || k.includes('ឆ្នាំ'))
       return 'batch_year';
     if (k.includes('degree') || k.includes('កម្រិត')) return 'degree_level';
     if (k.includes('shift') || k.includes('វេន')) return 'study_shift';
     if (k.includes('address') || k.includes('អាសយដ្ឋាន')) return 'address';
-    if (k.includes('birth') || k.includes('កំណើត') || k.includes('dob'))
-      return 'date_of_birth';
     if (k.includes('password') || k.includes('ពាក្យសម្ងាត់')) return 'password';
     if (k.includes('status') || k.includes('ស្ថានភាព')) return 'status';
     return key;
@@ -2180,6 +2268,7 @@ const ManageStudentsYear1 = () => {
             return Boolean(
               item.first_name ||
                 item.last_name ||
+                item.full_name ||
                 item.email ||
                 item.student_code ||
                 item.phone
@@ -2207,6 +2296,15 @@ const ManageStudentsYear1 = () => {
           Object.keys(row).forEach((k) => {
             item[normalizeHeaderKey(k)] = row[k]?.toString().trim();
           });
+
+          // ✅ ១. បំបែក និងរក្សាឈ្មោះតាមទម្លាប់ខ្មែរ (នាមត្រកូលនៅមុខ នាមខ្លួននៅក្រោយ)
+          const { last_name: resolvedLast, first_name: resolvedFirst } =
+            resolveKhmerNameParts(item.last_name, item.first_name, item.full_name);
+          item.last_name = resolvedLast;
+          item.first_name = resolvedFirst;
+
+          // ✅ ២. សម្អាតដកឃ្លាចេញពីអ៊ីមែលមុនឆែក
+          item.email = (item.email || '').replace(/\s+/g, '').trim();
 
           const errors = [];
           if (!item.first_name)
@@ -2262,12 +2360,14 @@ const ManageStudentsYear1 = () => {
             cleanPassword = '12345678';
           }
 
-          let cleanBatchYear = (item.batch_year || '').trim();
+         let cleanBatchYear = (item.batch_year || '').trim();
           if (
             !cleanBatchYear ||
             /^ជំនាន់ទី\s*,\s*ឆ្នាំទី[១1]$/.test(cleanBatchYear)
           ) {
             cleanBatchYear = 'ឆ្នាំទី1';
+          } else if (!isYear1Student({ batch_year: cleanBatchYear })) {
+            cleanBatchYear = `${cleanBatchYear}, ឆ្នាំទី1`;
           }
 
           const normalizedDob = formatDateOnly(item.date_of_birth);
@@ -2312,7 +2412,7 @@ const ManageStudentsYear1 = () => {
     reader.readAsArrayBuffer(file);
   };
 
-  const handleConfirmImport = async () => {
+ const handleConfirmImport = async () => {
     if (!importPreview || importPreview.length === 0 || isImporting) return;
     const validItems = importPreview
       .filter((r) => r.isValid)
@@ -2324,20 +2424,49 @@ const ManageStudentsYear1 = () => {
     setIsImporting(true);
     setImportError('');
     try {
-      await api.post('/admin/students/import', { students: validItems });
+      const response = await api.post('/admin/students/import', {
+        students: validItems,
+      });
+
+      const importedCount = Number(response.data?.imported_count ?? 0);
+      const skippedList = Array.isArray(response.data?.skipped)
+        ? response.data.skipped
+        : [];
+
+      if (importedCount === 0) {
+        const firstSkip = skippedList[0];
+        const skipDetail = firstSkip
+          ? ` (${firstSkip.email}: ${firstSkip.reason})`
+          : '';
+        setImportError(
+          t(
+            `មិនមានសិស្សថ្មីត្រូវបាននាំចូលទេ ដោយសារអ៊ីមែលទាំង ${skippedList.length || validItems.length} នាក់មានក្នុងប្រព័ន្ធរួចហើយ${skipDetail}`,
+            `No new students were imported because all ${skippedList.length || validItems.length} emails already exist in the system${skipDetail}`
+          )
+        );
+        return;
+      }
+
+      ADMIN_STUDENTS_Y1_MEM_CACHE.lastSyncedAt = 0;
       try {
         sessionStorage.removeItem(getStudentsY1CacheKey(currentAdminId));
         localStorage.removeItem(getStudentsY1CacheKey(currentAdminId));
         localStorage.removeItem(getStudentsY1MetaCacheKey(currentAdminId));
         localStorage.removeItem(CACHE_KEY_LEGACY_STUDENTS);
         localStorage.removeItem(CACHE_KEY_LEGACY_META);
+        localStorage.removeItem(getAllStudentsCacheKey(currentAdminId));
+        localStorage.removeItem(CACHE_KEY_SHARED_STUDENTS);
       } catch (e) {}
 
       pushLocalNotification({
         titleKm: 'បាននាំចូលទិន្នន័យសិស្សពី Excel',
         titleEn: 'Students Imported from Excel',
-        descKm: `ទិន្នន័យសិស្សចំនួន ${validItems.length} នាក់ត្រូវបាននាំចូល និងធ្វើបច្ចុប្បន្នភាពរួចរាល់។`,
-        descEn: `${validItems.length} students were successfully imported/updated.`,
+        descKm: `ទិន្នន័យសិស្សចំនួន ${importedCount} នាក់ត្រូវបាននាំចូលរួចរាល់${
+          skippedList.length > 0 ? ` (រំលង ${skippedList.length} នាក់ស្ទួន)` : ''
+        }។`,
+        descEn: `${importedCount} students were successfully imported${
+          skippedList.length > 0 ? ` (${skippedList.length} skipped)` : ''
+        }.`,
         category: 'import',
         link: '/students/year-1',
       });
@@ -2345,10 +2474,15 @@ const ManageStudentsYear1 = () => {
       setShowImportModal(false);
       setImportPreview([]);
       setSelectedFileName('');
-      fetchStudents(true);
+      await fetchStudents(true);
     } catch (error) {
-      console.error('Import Error:', error);
+      console.error('Import Error:', error.response?.data || error);
+      const apiErrors = error.response?.data?.errors;
+      const firstValidationMsg = apiErrors
+        ? Object.values(apiErrors).flat()[0]
+        : null;
       const errMsg =
+        firstValidationMsg ||
         error.response?.data?.message ||
         t(
           'មានបញ្ហាក្នុងការនាំចូលទិន្នន័យសិស្ស!',
