@@ -394,6 +394,7 @@ const formatDateOnly = (dateVal) => {
   return str;
 };
 
+const isTempTeacherId = (id) => String(id ?? '').startsWith('temp_');
 const getTeacherFullName = (person) => {
   if (!person) return '';
   return `${person.last_name || ''} ${person.first_name || ''}`.trim();
@@ -967,7 +968,7 @@ const ManageTeachers = () => {
     }));
   };
 
-  const handleSubmit = async (e) => {
+ const handleSubmit = async (e) => {
     e.preventDefault();
     if (isSubmitting) return;
     setFormError('');
@@ -980,54 +981,129 @@ const ManageTeachers = () => {
       (d) => String(d.id) === String(finalDepartmentId)
     );
 
-    setIsSubmitting(true);
-    try {
-      if (editingTeacher) {
-        const resolvedEmail =
-          !formData.email || formData.email.includes('*')
-            ? editingTeacher.email
-            : formData.email.trim();
+    const resolvedEmail = editingTeacher
+      ? !formData.email || formData.email.includes('*')
+        ? editingTeacher.email
+        : formData.email.trim()
+      : formData.email.trim();
 
-        const dataToUpdate = {
-          ...formData,
+    // ✅ ឆែកអ៊ីមែលស្ទួនក្នុងបញ្ជីភ្លាមៗ (0ms) មុននឹងបិទ Modal
+    const normalizedEmail = (resolvedEmail || '').toLowerCase();
+    const isDupLocalEmail =
+      normalizedEmail &&
+      teachers.some(
+        (tItem) =>
+          tItem.email?.toLowerCase() === normalizedEmail &&
+          (!editingTeacher || String(tItem.id) !== String(editingTeacher.id))
+      );
+    if (isDupLocalEmail) {
+      setFormError(
+        t(
+          'អ៊ីមែលនេះមានក្នុងប្រព័ន្ធរួចហើយ!',
+          'This email already exists in the system!'
+        )
+      );
+      return;
+    }
+
+    const formSnapshot = { ...formData };
+    const editingSnapshot = editingTeacher;
+
+    // ------------------------------------------------------------------
+    // ករណីទី ១៖ កែប្រែព័ត៌មានគ្រូបង្រៀន (0ms Instant Edit)
+    // ------------------------------------------------------------------
+    if (editingSnapshot) {
+      const dataToUpdate = {
+        ...formSnapshot,
+        email: resolvedEmail,
+        department_id: finalDepartmentId,
+      };
+      const payload = { ...dataToUpdate, role_id: effectiveRoleId };
+      if (!payload.password) delete payload.password;
+
+      const optimisticUpdated = {
+        ...editingSnapshot,
+        ...dataToUpdate,
+        profile_image:
+          editingSnapshot.profile_image ||
+          ADMIN_TEACHERS_MEM_CACHE.avatarMap[editingSnapshot.id] ||
+          null,
+        department: matchedDept || editingSnapshot.department,
+        user: {
+          ...(editingSnapshot.user || {}),
+          status: dataToUpdate.status || editingSnapshot.user?.status || 'active',
           email: resolvedEmail,
-          department_id: finalDepartmentId,
-        };
-        const payload = { ...dataToUpdate, role_id: effectiveRoleId };
-        if (!payload.password) delete payload.password;
+        },
+      };
+
+      // ✅ អាប់ដេត UI + បិទ Modal ភ្លាមៗក្នុង 0ms
+      setShowModal(false);
+      resetForm();
+
+      setTeachers((prev) => {
+        const newList = prev.map((item) =>
+          String(item.id) === String(editingSnapshot.id)
+            ? optimisticUpdated
+            : item
+        );
+        if (page === 1 && !debouncedSearch) {
+          ADMIN_TEACHERS_MEM_CACHE.teachers = newList;
+          ADMIN_TEACHERS_MEM_CACHE.lastSyncedAt = Date.now();
+          safeWriteTeachersStorageMulti(
+            [getTeachersCacheKey(currentAdminId), CACHE_KEY_SHARED_TEACHERS],
+            newList,
+            currentAdminId
+          );
+        } else if (Array.isArray(ADMIN_TEACHERS_MEM_CACHE.teachers)) {
+          const syncedCache = ADMIN_TEACHERS_MEM_CACHE.teachers.map((item) =>
+            String(item.id) === String(editingSnapshot.id)
+              ? optimisticUpdated
+              : item
+          );
+          ADMIN_TEACHERS_MEM_CACHE.teachers = syncedCache;
+          safeWriteTeachersStorageMulti(
+            [getTeachersCacheKey(currentAdminId), CACHE_KEY_SHARED_TEACHERS],
+            syncedCache,
+            currentAdminId
+          );
+        }
+        return newList;
+      });
+
+      // ✅ ផ្ញើ API នៅផ្ទៃខាងក្រោយ
+      try {
         const response = await api.put(
-          `/admin/teachers/${editingTeacher.id}`,
+          `/admin/teachers/${editingSnapshot.id}`,
           payload
         );
-
         const serverData = response.data?.data || response.data;
-        const updatedTeacher = {
-          ...editingTeacher,
-          ...dataToUpdate,
-          ...(serverData && typeof serverData === 'object' ? serverData : {}),
-          profile_image:
-            serverData?.profile_image ||
-            editingTeacher.profile_image ||
-            ADMIN_TEACHERS_MEM_CACHE.avatarMap[editingTeacher.id],
-          department:
-            serverData?.department || matchedDept || editingTeacher.department,
-          user: { ...(editingTeacher.user || {}), status: dataToUpdate.status },
-        };
-
-        setTeachers((prev) => {
-          const newList = prev.map((item) =>
-            item.id === editingTeacher.id ? updatedTeacher : item
-          );
-          if (page === 1 && !debouncedSearch) {
-            ADMIN_TEACHERS_MEM_CACHE.teachers = newList;
-            safeWriteTeachersStorageMulti(
-              [getTeachersCacheKey(currentAdminId), CACHE_KEY_SHARED_TEACHERS],
-              newList,
-              currentAdminId
+        if (serverData && typeof serverData === 'object') {
+          const syncedTeacher = {
+            ...optimisticUpdated,
+            ...serverData,
+            profile_image:
+              serverData.profile_image || optimisticUpdated.profile_image,
+            department:
+              serverData.department || matchedDept || editingSnapshot.department,
+          };
+          setTeachers((prev) => {
+            const syncedList = prev.map((item) =>
+              String(item.id) === String(editingSnapshot.id)
+                ? syncedTeacher
+                : item
             );
-          }
-          return newList;
-        });
+            if (page === 1 && !debouncedSearch) {
+              ADMIN_TEACHERS_MEM_CACHE.teachers = syncedList;
+              ADMIN_TEACHERS_MEM_CACHE.lastSyncedAt = Date.now();
+              safeWriteTeachersStorageMulti(
+                [getTeachersCacheKey(currentAdminId), CACHE_KEY_SHARED_TEACHERS],
+                syncedList,
+                currentAdminId
+              );
+            }
+            return syncedList;
+          });
+        }
 
         pushLocalNotification({
           titleKm: 'បានកែប្រែព័ត៌មានគ្រូបង្រៀនជោគជ័យ',
@@ -1037,59 +1113,136 @@ const ManageTeachers = () => {
           category: 'teacher',
           link: '/teachers',
         });
-      } else {
-        const dataToCreate = {
-          ...formData,
-          department_id: finalDepartmentId,
-          employment_type: formData.employment_type || 'Full-time',
-          status: formData.status || 'active',
-        };
-        const payload = { ...dataToCreate, role_id: effectiveRoleId };
-        const response = await api.post('/admin/teachers', payload);
-
-        const serverData = response.data?.data || response.data;
-        const newTeacher = {
-          ...dataToCreate,
-          ...(serverData && typeof serverData === 'object'
-            ? serverData
-            : { id: Date.now() }),
-          profile_image: serverData?.profile_image || null,
-          department: serverData?.department || matchedDept || null,
-          user: { status: dataToCreate.status },
-        };
-
-        const newMeta = { ...meta, total: (meta.total || 0) + 1 };
-        setMeta(newMeta);
-        ADMIN_TEACHERS_MEM_CACHE.meta = newMeta;
-
+      } catch (error) {
+        console.error('Update teacher error:', error.response?.data || error);
+        // ❌ បើ Server បរាជ័យ -> ត្រឡប់ទិន្នន័យដើម និងបើក Modal ប្រាប់ Error វិញ
         setTeachers((prev) => {
-          const newList = [newTeacher, ...prev].slice(0, perPage);
+          const rolledBack = prev.map((item) =>
+            String(item.id) === String(editingSnapshot.id)
+              ? editingSnapshot
+              : item
+          );
           if (page === 1 && !debouncedSearch) {
-            ADMIN_TEACHERS_MEM_CACHE.teachers = newList;
+            ADMIN_TEACHERS_MEM_CACHE.teachers = rolledBack;
             safeWriteTeachersStorageMulti(
               [getTeachersCacheKey(currentAdminId), CACHE_KEY_SHARED_TEACHERS],
-              newList,
-              currentAdminId,
-              newMeta
+              rolledBack,
+              currentAdminId
             );
           }
-          return newList;
+          return rolledBack;
         });
 
-        pushLocalNotification({
-          titleKm: 'បានបង្កើតគណនីគ្រូបង្រៀនថ្មីជោគជ័យ',
-          titleEn: 'New Teacher Created',
-          descKm: `គណនីគ្រូបង្រៀន «${getTeacherFullName(dataToCreate)}» ត្រូវបានបង្កើតថ្មី។`,
-          descEn: `Teacher account "${getTeacherFullName(dataToCreate)}" was created.`,
-          category: 'teacher',
-          link: '/teachers',
-        });
+        const apiErrors = error.response?.data?.errors;
+        const firstValidationMsg = apiErrors
+          ? Object.values(apiErrors).flat()[0]
+          : null;
+        const errMsg =
+          firstValidationMsg ||
+          error.response?.data?.message ||
+          t(
+            'មិនអាចកែប្រែទិន្នន័យគ្រូបង្រៀនបានទេ (អ៊ីមែល ឬអត្តលេខអាចស្ទួន)!',
+            'Could not update teacher data (email or teacher code may already exist)!'
+          );
+        setEditingTeacher(editingSnapshot);
+        setFormData(formSnapshot);
+        setFormError(String(errMsg));
+        setShowModal(true);
       }
-      setShowModal(false);
-      resetForm();
-      fetchTeachers(true);
+      return;
+    }
+
+    // ------------------------------------------------------------------
+    // ករណីទី ២៖ បង្កើតគណនីគ្រូបង្រៀនថ្មី (0ms Instant Create)
+    // ------------------------------------------------------------------
+    const dataToCreate = {
+      ...formSnapshot,
+      email: resolvedEmail,
+      department_id: finalDepartmentId,
+      employment_type: formSnapshot.employment_type || 'Full-time',
+      status: formSnapshot.status || 'active',
+    };
+    const payload = { ...dataToCreate, role_id: effectiveRoleId };
+
+    const tempId = `temp_tch_${Date.now()}`;
+    const optimisticNewTeacher = {
+      ...dataToCreate,
+      id: tempId,
+      teacher_code: dataToCreate.teacher_code || '...',
+      profile_image: null,
+      department: matchedDept || null,
+      user: { status: dataToCreate.status, email: resolvedEmail },
+    };
+
+    // ✅ បញ្ចូលលើតារាង + បិទ Modal ភ្លាមៗក្នុង 0ms
+    setShowModal(false);
+    resetForm();
+
+    const nextMeta = { ...meta, total: (meta.total || 0) + 1 };
+    setMeta(nextMeta);
+    ADMIN_TEACHERS_MEM_CACHE.meta = nextMeta;
+
+    setTeachers((prev) => {
+      const newList = [optimisticNewTeacher, ...prev].slice(0, perPage);
+      if (page === 1 && !debouncedSearch) {
+        ADMIN_TEACHERS_MEM_CACHE.teachers = newList;
+        ADMIN_TEACHERS_MEM_CACHE.lastSyncedAt = Date.now();
+      }
+      return newList;
+    });
+
+    // ✅ ផ្ញើ API នៅផ្ទៃខាងក្រោយ រួចប្ដូរ tempId ទៅជា ID ពិតពី Database
+    try {
+      const response = await api.post('/admin/teachers', payload);
+      const serverData = response.data?.data || response.data;
+      const createdTeacher = {
+        ...optimisticNewTeacher,
+        ...(serverData && typeof serverData === 'object' ? serverData : {}),
+        profile_image: serverData?.profile_image || null,
+        department: serverData?.department || matchedDept || null,
+        user: serverData?.user || { status: dataToCreate.status, email: resolvedEmail },
+      };
+
+      setTeachers((prev) => {
+        const syncedList = prev.map((item) =>
+          item.id === tempId ? createdTeacher : item
+        );
+        if (page === 1 && !debouncedSearch) {
+          ADMIN_TEACHERS_MEM_CACHE.teachers = syncedList;
+          ADMIN_TEACHERS_MEM_CACHE.lastSyncedAt = Date.now();
+          safeWriteTeachersStorageMulti(
+            [getTeachersCacheKey(currentAdminId), CACHE_KEY_SHARED_TEACHERS],
+            syncedList,
+            currentAdminId,
+            nextMeta
+          );
+        }
+        return syncedList;
+      });
+
+      pushLocalNotification({
+        titleKm: 'បានបង្កើតគណនីគ្រូបង្រៀនថ្មីជោគជ័យ',
+        titleEn: 'New Teacher Created',
+        descKm: `គណនីគ្រូបង្រៀន «${getTeacherFullName(dataToCreate)}» ត្រូវបានបង្កើតថ្មី។`,
+        descEn: `Teacher account "${getTeacherFullName(dataToCreate)}" was created.`,
+        category: 'teacher',
+        link: '/teachers',
+      });
     } catch (error) {
-      console.error('Submit error:', error.response?.data || error);
+      console.error('Create teacher error:', error.response?.data || error);
+      // ❌ បើ Server បរាជ័យ -> ដកជួរ tempId ចេញ និងបើក Modal ប្រាប់ Error វិញ
+      setTeachers((prev) => {
+        const rolledBack = prev.filter((item) => item.id !== tempId);
+        if (page === 1 && !debouncedSearch) {
+          ADMIN_TEACHERS_MEM_CACHE.teachers = rolledBack;
+        }
+        return rolledBack;
+      });
+      setMeta((prev) => ({
+        ...prev,
+        total: Math.max(0, (prev.total || 1) - 1),
+      }));
+
       const apiErrors = error.response?.data?.errors;
       const firstValidationMsg = apiErrors
         ? Object.values(apiErrors).flat()[0]
@@ -1101,61 +1254,70 @@ const ManageTeachers = () => {
           'មិនអាចរក្សាទុកទិន្នន័យគ្រូបង្រៀនបានទេ (អ៊ីមែល ឬអត្តលេខអាចស្ទួន)!',
           'Could not save teacher data (email or teacher code may already exist)!'
         );
+      setEditingTeacher(null);
+      setFormData(formSnapshot);
       setFormError(String(errMsg));
-    } finally {
-      setIsSubmitting(false);
+      setShowModal(true);
     }
   };
 
   const handleDeleteClick = (teacher) => {
+    if (!teacher || isTempTeacherId(teacher.id)) return;
     setDeleteError('');
     setTeacherToDelete(teacher);
     setShowDeleteModal(true);
   };
 
- const confirmDelete = async () => {
-    if (!teacherToDelete || isDeleting) return;
+const confirmDelete = async () => {
+    if (!teacherToDelete || isTempTeacherId(teacherToDelete.id)) return;
 
-    const deletedId = teacherToDelete.id;
-    const deletedName = getTeacherFullName(teacherToDelete);
+    const targetTeacher = teacherToDelete;
+    const deletedId = targetTeacher.id;
+    const deletedName = getTeacherFullName(targetTeacher);
+    const originalIndex = teachers.findIndex(
+      (item) => String(item.id) === String(deletedId)
+    );
 
-    setIsDeleting(true);
+    // ✅ បិទ Modal និងដកជួរគ្រូបង្រៀនចេញភ្លាមៗក្នុង 0ms
+    setShowDeleteModal(false);
+    setTeacherToDelete(null);
     setDeleteError('');
 
+    const newMeta = { ...meta, total: Math.max(0, (meta.total || 1) - 1) };
+    setMeta(newMeta);
+    ADMIN_TEACHERS_MEM_CACHE.meta = newMeta;
+
+    setTeachers((prev) => {
+      const newList = prev.filter(
+        (item) => String(item.id) !== String(deletedId)
+      );
+      if (page === 1 && !debouncedSearch) {
+        ADMIN_TEACHERS_MEM_CACHE.teachers = newList;
+        ADMIN_TEACHERS_MEM_CACHE.lastSyncedAt = Date.now();
+        safeWriteTeachersStorageMulti(
+          [getTeachersCacheKey(currentAdminId), CACHE_KEY_SHARED_TEACHERS],
+          newList,
+          currentAdminId,
+          newMeta
+        );
+      } else if (Array.isArray(ADMIN_TEACHERS_MEM_CACHE.teachers)) {
+        const syncedCache = ADMIN_TEACHERS_MEM_CACHE.teachers.filter(
+          (item) => String(item.id) !== String(deletedId)
+        );
+        ADMIN_TEACHERS_MEM_CACHE.teachers = syncedCache;
+        safeWriteTeachersStorageMulti(
+          [getTeachersCacheKey(currentAdminId), CACHE_KEY_SHARED_TEACHERS],
+          syncedCache,
+          currentAdminId,
+          newMeta
+        );
+      }
+      return newList;
+    });
+
+    // ✅ លុបលើ Server នៅផ្ទៃខាងក្រោយ
     try {
       await api.delete(`/admin/teachers/${deletedId}`);
-
-      const newMeta = { ...meta, total: Math.max(0, (meta.total || 1) - 1) };
-      setMeta(newMeta);
-      ADMIN_TEACHERS_MEM_CACHE.meta = newMeta;
-
-      setTeachers((prev) => {
-        const newList = prev.filter((item) => String(item.id) !== String(deletedId));
-        if (page === 1 && !debouncedSearch) {
-          ADMIN_TEACHERS_MEM_CACHE.teachers = newList;
-          safeWriteTeachersStorageMulti(
-            [getTeachersCacheKey(currentAdminId), CACHE_KEY_SHARED_TEACHERS],
-            newList,
-            currentAdminId,
-            newMeta
-          );
-        } else if (Array.isArray(ADMIN_TEACHERS_MEM_CACHE.teachers)) {
-          const syncedCache = ADMIN_TEACHERS_MEM_CACHE.teachers.filter(
-            (item) => String(item.id) !== String(deletedId)
-          );
-          ADMIN_TEACHERS_MEM_CACHE.teachers = syncedCache;
-          safeWriteTeachersStorageMulti(
-            [getTeachersCacheKey(currentAdminId), CACHE_KEY_SHARED_TEACHERS],
-            syncedCache,
-            currentAdminId,
-            newMeta
-          );
-        }
-        return newList;
-      });
-
-      setShowDeleteModal(false);
-      setTeacherToDelete(null);
 
       pushLocalNotification({
         titleKm: 'បានលុបគណនីគ្រូបង្រៀនចេញពីប្រព័ន្ធ',
@@ -1167,15 +1329,42 @@ const ManageTeachers = () => {
       });
     } catch (error) {
       console.error('Failed to delete teacher:', error.response?.data || error);
+      // ❌ បើ Server លុបមិនបាន -> ដាក់គ្រូបង្រៀនត្រឡប់ចូលទីតាំងដើមវិញ និងបើក Modal ប្រាប់ Error
+      const restoredMeta = { ...newMeta, total: (newMeta.total || 0) + 1 };
+      setMeta(restoredMeta);
+      ADMIN_TEACHERS_MEM_CACHE.meta = restoredMeta;
+
+      setTeachers((prev) => {
+        if (prev.some((item) => String(item.id) === String(deletedId))) {
+          return prev;
+        }
+        const restored = [...prev];
+        const insertAt =
+          originalIndex >= 0 && originalIndex <= restored.length
+            ? originalIndex
+            : 0;
+        restored.splice(insertAt, 0, targetTeacher);
+        if (page === 1 && !debouncedSearch) {
+          ADMIN_TEACHERS_MEM_CACHE.teachers = restored;
+          safeWriteTeachersStorageMulti(
+            [getTeachersCacheKey(currentAdminId), CACHE_KEY_SHARED_TEACHERS],
+            restored,
+            currentAdminId,
+            restoredMeta
+          );
+        }
+        return restored;
+      });
+
       const errMsg =
         error.response?.data?.message ||
         t(
           'មិនអាចលុបគណនីគ្រូបង្រៀននេះបានទេ សូមពិនិត្យម្ដងទៀត!',
           'Failed to delete this teacher account!'
         );
+      setTeacherToDelete(targetTeacher);
       setDeleteError(String(errMsg));
-    } finally {
-      setIsDeleting(false);
+      setShowDeleteModal(true);
     }
   };
 
@@ -1205,6 +1394,7 @@ const ManageTeachers = () => {
   };
 
   const openEditModal = (teacher) => {
+    if (!teacher || isTempTeacherId(teacher.id)) return;
     setFormError('');
     setEditingTeacher(teacher);
     setFormData({
@@ -1634,7 +1824,7 @@ const ManageTeachers = () => {
     reader.readAsArrayBuffer(file);
   };
 
-  const handleConfirmImport = async () => {
+ const handleConfirmImport = async () => {
     if (!importPreview || importPreview.length === 0 || isImporting) return;
     const validItems = importPreview
       .filter((r) => r.isValid)
@@ -1644,10 +1834,79 @@ const ManageTeachers = () => {
       return;
     }
 
-    setIsImporting(true);
+    const previewSnapshot = [...importPreview];
+    const fileNameSnapshot = selectedFileName;
+    const tempBatchPrefix = `temp_imp_${Date.now()}_`;
+
+    // ✅ បង្កើតជួរបណ្ដោះអាសន្នដើម្បីបង្ហាញលើតារាងភ្លាមៗក្នុង 0ms
+    const optimisticRows = validItems.map((item, idx) => ({
+      ...item,
+      id: `${tempBatchPrefix}${idx}`,
+      teacher_code: item.teacher_code || '...',
+      department:
+        departments.find((d) => String(d.id) === String(item.department_id)) ||
+        null,
+      user: {
+        status: item.status || 'active',
+        email: item.email,
+      },
+      profile_image: null,
+    }));
+
+    // ✅ បិទ Modal និងបង្ហាញគ្រូបង្រៀនថ្មីលើតារាងភ្លាមៗក្នុង 0ms
+    setShowImportModal(false);
+    setImportPreview([]);
+    setSelectedFileName('');
     setImportError('');
+
+    setTeachers((prev) => [...optimisticRows, ...prev].slice(0, perPage));
+    setMeta((prev) => ({
+      ...prev,
+      total: (prev.total || 0) + optimisticRows.length,
+    }));
+
+    // ✅ បញ្ជូនទៅ Backend នៅផ្ទៃខាងក្រោយ
     try {
-      await api.post('/admin/teachers/import', { teachers: validItems });
+      const response = await api.post('/admin/teachers/import', {
+        teachers: validItems,
+      });
+
+      const hasImportedCount =
+        response.data && response.data.imported_count !== undefined;
+      const importedCount = hasImportedCount
+        ? Number(response.data.imported_count)
+        : validItems.length;
+      const skippedList = Array.isArray(response.data?.skipped)
+        ? response.data.skipped
+        : [];
+
+      if (hasImportedCount && importedCount === 0) {
+        // ❌ បើ Server រំលងចោលទាំងអស់ -> ដកជួរបណ្ដោះអាសន្នចេញ និងបើក Modal ប្រាប់មូលហេតុ
+        setTeachers((prev) =>
+          prev.filter((item) => !String(item.id).startsWith(tempBatchPrefix))
+        );
+        setMeta((prev) => ({
+          ...prev,
+          total: Math.max(0, (prev.total || 0) - optimisticRows.length),
+        }));
+
+        const firstSkip = skippedList[0];
+        const skipDetail = firstSkip
+          ? ` (${firstSkip.email}: ${firstSkip.reason})`
+          : '';
+        setImportPreview(previewSnapshot);
+        setSelectedFileName(fileNameSnapshot);
+        setImportError(
+          t(
+            `មិនមានគ្រូបង្រៀនថ្មីត្រូវបាននាំចូលទេ ដោយសារអ៊ីមែលទាំង ${skippedList.length || validItems.length} នាក់មានក្នុងប្រព័ន្ធរួចហើយ${skipDetail}`,
+            `No new teachers were imported because all ${skippedList.length || validItems.length} emails already exist in the system${skipDetail}`
+          )
+        );
+        setShowImportModal(true);
+        return;
+      }
+
+      ADMIN_TEACHERS_MEM_CACHE.lastSyncedAt = 0;
       try {
         sessionStorage.removeItem(getTeachersCacheKey(currentAdminId));
         localStorage.removeItem(getTeachersCacheKey(currentAdminId));
@@ -1660,27 +1919,44 @@ const ManageTeachers = () => {
       pushLocalNotification({
         titleKm: 'បាននាំចូលទិន្នន័យគ្រូបង្រៀនពី Excel',
         titleEn: 'Teachers Imported from Excel',
-        descKm: `ទិន្នន័យគ្រូបង្រៀនចំនួន ${validItems.length} នាក់ត្រូវបាននាំចូល និងធ្វើបច្ចុប្បន្នភាពរួចរាល់។`,
-        descEn: `${validItems.length} teachers were successfully imported/updated.`,
+        descKm: `ទិន្នន័យគ្រូបង្រៀនចំនួន ${importedCount} នាក់ត្រូវបាននាំចូលរួចរាល់${
+          skippedList.length > 0 ? ` (រំលង ${skippedList.length} នាក់ស្ទួន)` : ''
+        }។`,
+        descEn: `${importedCount} teachers were successfully imported${
+          skippedList.length > 0 ? ` (${skippedList.length} skipped)` : ''
+        }.`,
         category: 'import',
         link: '/teachers',
       });
 
-      setShowImportModal(false);
-      setImportPreview([]);
-      setSelectedFileName('');
+      // ✅ ទាញ ID និងអត្តលេខពិតពី Database មកជំនួសស្ងៀមៗនៅផ្ទៃខាងក្រោយ
       fetchTeachers(true);
     } catch (error) {
-      console.error('Import submit error:', error);
+      console.error('Import submit error:', error.response?.data || error);
+      // ❌ បើ Server មានបញ្ហា -> ដកជួរបណ្ដោះអាសន្នចេញ និងបើក Modal ប្រាប់ Error
+      setTeachers((prev) =>
+        prev.filter((item) => !String(item.id).startsWith(tempBatchPrefix))
+      );
+      setMeta((prev) => ({
+        ...prev,
+        total: Math.max(0, (prev.total || 0) - optimisticRows.length),
+      }));
+
+      const apiErrors = error.response?.data?.errors;
+      const firstValidationMsg = apiErrors
+        ? Object.values(apiErrors).flat()[0]
+        : null;
       const errMsg =
+        firstValidationMsg ||
         error.response?.data?.message ||
         t(
           'មានបញ្ហាក្នុងការនាំចូលទិន្នន័យគ្រូបង្រៀន!',
           'Error importing teachers!'
         );
+      setImportPreview(previewSnapshot);
+      setSelectedFileName(fileNameSnapshot);
       setImportError(String(errMsg));
-    } finally {
-      setIsImporting(false);
+      setShowImportModal(true);
     }
   };
 

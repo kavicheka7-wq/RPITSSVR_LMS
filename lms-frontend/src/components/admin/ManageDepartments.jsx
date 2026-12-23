@@ -94,6 +94,7 @@ const resolveAdminUid = (contextUser) => {
   return 'default_admin';
 };
 
+const isTempDeptId = (id) => String(id ?? '').startsWith('temp_');
 // ✅ អនុគមន៍ទាញយកឈ្មោះដេប៉ាតឺម៉ង់ដើមពី Database ដោយមិនបម្លែងភាសាខ្មែរ-អង់គ្លេស
 const getDepartmentDisplayName = (dept) => {
   if (!dept) return '';
@@ -289,7 +290,7 @@ const ManageDepartments = () => {
   };
 
   // ✅ រក្សាទុកដេប៉ាតឺម៉ង់ថ្មី ឬការកែប្រែ រួចធ្វើបច្ចុប្បន្នភាពលើអេក្រង់ភ្លាមៗ
-  const handleSubmit = async (e) => {
+ const handleSubmit = async (e) => {
     e.preventDefault();
     if (isSubmitting) return;
     setFormError('');
@@ -305,34 +306,79 @@ const ManageDepartments = () => {
       return;
     }
 
-    setIsSubmitting(true);
-    try {
-      const payload = {
-        name: cleanName,
-        department_name: cleanName,
-        description: formData.description ? formData.description.trim() : '',
+    // ✅ ឆែកឈ្មោះដេប៉ាតឺម៉ង់ស្ទួនភ្លាមៗ (0ms) មុននឹងបិទ Modal
+    const normalizedName = cleanName.toLowerCase();
+    const isDupLocalName = departments.some(
+      (d) =>
+        getDepartmentDisplayName(d).trim().toLowerCase() === normalizedName &&
+        (!editingDepartment || String(d.id) !== String(editingDepartment.id))
+    );
+    if (isDupLocalName) {
+      setFormError(
+        t(
+          'ឈ្មោះដេប៉ាតឺម៉ង់នេះមានក្នុងប្រព័ន្ធរួចហើយ!',
+          'This department name already exists!'
+        )
+      );
+      return;
+    }
+
+    const payload = {
+      name: cleanName,
+      department_name: cleanName,
+      description: formData.description ? formData.description.trim() : '',
+    };
+
+    const formSnapshot = { ...formData };
+    const editingSnapshot = editingDepartment;
+
+    // ------------------------------------------------------------------
+    // ករណីទី ១៖ កែប្រែដេប៉ាតឺម៉ង់ (0ms Instant Edit)
+    // ------------------------------------------------------------------
+    if (editingSnapshot) {
+      const optimisticUpdated = {
+        ...editingSnapshot,
+        ...payload,
       };
 
-      if (editingDepartment) {
+      // ✅ អាប់ដេត UI + បិទ Modal ភ្លាមៗក្នុង 0ms
+      setShowModal(false);
+      resetForm();
+
+      setDepartments((prev) => {
+        const newList = prev.map((d) =>
+          String(d.id) === String(editingSnapshot.id) ? optimisticUpdated : d
+        );
+        ADMIN_DEPTS_MEM_CACHE.departments = newList;
+        ADMIN_DEPTS_MEM_CACHE.lastSyncedAt = Date.now();
+        safeSaveDeptsStorage(currentAdminId, newList);
+        return newList;
+      });
+
+      // ✅ ផ្ញើ API នៅផ្ទៃខាងក្រោយ
+      try {
         const response = await api.put(
-          `${deptApiBase}/${editingDepartment.id}`,
+          `${deptApiBase}/${editingSnapshot.id}`,
           payload
         );
         const serverData = response.data?.data || response.data;
-        const updatedDept = {
-          ...editingDepartment,
-          ...payload,
-          ...(serverData && typeof serverData === 'object' ? serverData : {}),
-        };
+        if (serverData && typeof serverData === 'object') {
+          const syncedDept = {
+            ...optimisticUpdated,
+            ...serverData,
+          };
+          setDepartments((prev) => {
+            const syncedList = prev.map((d) =>
+              String(d.id) === String(editingSnapshot.id) ? syncedDept : d
+            );
+            ADMIN_DEPTS_MEM_CACHE.departments = syncedList;
+            ADMIN_DEPTS_MEM_CACHE.lastSyncedAt = Date.now();
+            safeSaveDeptsStorage(currentAdminId, syncedList);
+            return syncedList;
+          });
+        }
 
-        setDepartments((prev) => {
-          const newList = prev.map((d) =>
-            d.id === editingDepartment.id ? updatedDept : d
-          );
-          ADMIN_DEPTS_MEM_CACHE.departments = newList;
-          safeSaveDeptsStorage(currentAdminId, newList);
-          return newList;
-        });
+        clearDepartmentsCache();
 
         pushLocalNotification({
           titleKm: 'បានកែប្រែដេប៉ាតឺម៉ង់',
@@ -342,41 +388,97 @@ const ManageDepartments = () => {
           category: 'department',
           link: '/departments',
         });
-      } else {
-        const response = await api.post(deptApiBase, payload);
-        const serverData = response.data?.data || response.data;
-        const newDept = {
-          id: Date.now(),
-          teachers_count: 0,
-          students_count: 0,
-          courses_count: 0,
-          ...payload,
-          ...(serverData && typeof serverData === 'object' ? serverData : {}),
-        };
-
+      } catch (error) {
+        console.error('Error updating department:', error.response?.data || error);
+        // ❌ បើ Server បរាជ័យ -> ត្រឡប់ទិន្នន័យដើម និងបើក Modal ប្រាប់ Error វិញ
         setDepartments((prev) => {
-          const newList = [...prev, newDept];
-          ADMIN_DEPTS_MEM_CACHE.departments = newList;
-          safeSaveDeptsStorage(currentAdminId, newList);
-          return newList;
+          const rolledBack = prev.map((d) =>
+            String(d.id) === String(editingSnapshot.id) ? editingSnapshot : d
+          );
+          ADMIN_DEPTS_MEM_CACHE.departments = rolledBack;
+          safeSaveDeptsStorage(currentAdminId, rolledBack);
+          return rolledBack;
         });
 
-        pushLocalNotification({
-          titleKm: 'បានបង្កើតដេប៉ាតឺម៉ង់ថ្មី',
-          titleEn: 'New Department Created',
-          descKm: `ដេប៉ាតឺម៉ង់ «${cleanName}» ត្រូវបានបង្កើតចូលក្នុងប្រព័ន្ធជោគជ័យ។`,
-          descEn: `Department "${cleanName}" has been created successfully.`,
-          category: 'department',
-          link: '/departments',
-        });
+        const apiErrors = error.response?.data?.errors;
+        const firstValidationMsg = apiErrors
+          ? Object.values(apiErrors).flat()[0]
+          : null;
+        const errMsg =
+          firstValidationMsg ||
+          error.response?.data?.message ||
+          t(
+            'មិនអាចកែប្រែទិន្នន័យដេប៉ាតឺម៉ង់បានទេ (ឈ្មោះដេប៉ាតឺម៉ង់អាចស្ទួន)!',
+            'Could not update department data (department name may already exist)!'
+          );
+        setEditingDepartment(editingSnapshot);
+        setFormData(formSnapshot);
+        setFormError(String(errMsg));
+        setShowModal(true);
       }
+      return;
+    }
+
+    // ------------------------------------------------------------------
+    // ករណីទី ២៖ បង្កើតដេប៉ាតឺម៉ង់ថ្មី (0ms Instant Create)
+    // ------------------------------------------------------------------
+    const tempId = `temp_dept_${Date.now()}`;
+    const optimisticNewDept = {
+      id: tempId,
+      teachers_count: 0,
+      students_count: 0,
+      courses_count: 0,
+      ...payload,
+    };
+
+    // ✅ បញ្ចូលកាតថ្មី + បិទ Modal ភ្លាមៗក្នុង 0ms
+    setShowModal(false);
+    resetForm();
+
+    setDepartments((prev) => {
+      const newList = [...prev, optimisticNewDept];
+      ADMIN_DEPTS_MEM_CACHE.departments = newList;
+      ADMIN_DEPTS_MEM_CACHE.lastSyncedAt = Date.now();
+      return newList;
+    });
+
+    // ✅ ផ្ញើ API នៅផ្ទៃខាងក្រោយ រួចប្ដូរ tempId ទៅជា ID ពិតពី Database
+    try {
+      const response = await api.post(deptApiBase, payload);
+      const serverData = response.data?.data || response.data;
+      const createdDept = {
+        ...optimisticNewDept,
+        ...(serverData && typeof serverData === 'object' ? serverData : {}),
+      };
+
+      setDepartments((prev) => {
+        const syncedList = prev.map((d) => (d.id === tempId ? createdDept : d));
+        ADMIN_DEPTS_MEM_CACHE.departments = syncedList;
+        ADMIN_DEPTS_MEM_CACHE.lastSyncedAt = Date.now();
+        safeSaveDeptsStorage(currentAdminId, syncedList);
+        return syncedList;
+      });
 
       clearDepartmentsCache();
-      setShowModal(false);
-      resetForm();
-      fetchDepartments(true);
+
+      pushLocalNotification({
+        titleKm: 'បានបង្កើតដេប៉ាតឺម៉ង់ថ្មី',
+        titleEn: 'New Department Created',
+        descKm: `ដេប៉ាតឺម៉ង់ «${cleanName}» ត្រូវបានបង្កើតចូលក្នុងប្រព័ន្ធជោគជ័យ។`,
+        descEn: `Department "${cleanName}" has been created successfully.`,
+        category: 'department',
+        link: '/departments',
+      });
     } catch (error) {
-      console.error('Error saving department:', error);
+      console.error('Error creating department:', error.response?.data || error);
+      // ❌ បើ Server បរាជ័យ -> ដកកាត tempId ចេញ និងបើក Modal ប្រាប់ Error វិញ
+      setDepartments((prev) => {
+        const rolledBack = prev.filter((d) => d.id !== tempId);
+        ADMIN_DEPTS_MEM_CACHE.departments = rolledBack;
+        safeSaveDeptsStorage(currentAdminId, rolledBack);
+        return rolledBack;
+      });
+
       const apiErrors = error.response?.data?.errors;
       const firstValidationMsg = apiErrors
         ? Object.values(apiErrors).flat()[0]
@@ -388,40 +490,47 @@ const ManageDepartments = () => {
           'មិនអាចរក្សាទុកទិន្នន័យដេប៉ាតឺម៉ង់បានទេ (ឈ្មោះដេប៉ាតឺម៉ង់អាចស្ទួន)!',
           'Could not save department data (department name may already exist)!'
         );
+      setEditingDepartment(null);
+      setFormData(formSnapshot);
       setFormError(String(errMsg));
-    } finally {
-      setIsSubmitting(false);
+      setShowModal(true);
     }
   };
 
   const handleDeleteClick = (dept) => {
+    if (!dept || isTempDeptId(dept.id)) return;
     setDeleteError('');
     setSelectedDepartment(dept);
     setShowDeleteModal(true);
   };
 
-  const confirmDelete = async () => {
-    if (!selectedDepartment || isDeleting) return;
+ const confirmDelete = async () => {
+    if (!selectedDepartment || isTempDeptId(selectedDepartment.id)) return;
 
-    const deletedId = selectedDepartment.id;
-    const deletedName = getDepartmentDisplayName(selectedDepartment);
+    const targetDept = selectedDepartment;
+    const deletedId = targetDept.id;
+    const deletedName = getDepartmentDisplayName(targetDept);
+    const originalIndex = departments.findIndex(
+      (d) => String(d.id) === String(deletedId)
+    );
 
-    setIsDeleting(true);
+    // ✅ បិទ Modal និងដកកាតដេប៉ាតឺម៉ង់ចេញភ្លាមៗក្នុង 0ms
+    setShowDeleteModal(false);
+    setSelectedDepartment(null);
     setDeleteError('');
 
+    setDepartments((prev) => {
+      const newList = prev.filter((d) => String(d.id) !== String(deletedId));
+      ADMIN_DEPTS_MEM_CACHE.departments = newList;
+      ADMIN_DEPTS_MEM_CACHE.lastSyncedAt = Date.now();
+      safeSaveDeptsStorage(currentAdminId, newList);
+      return newList;
+    });
+
+    // ✅ លុបលើ Server នៅផ្ទៃខាងក្រោយ
     try {
       await api.delete(`${deptApiBase}/${deletedId}`);
-
-      setDepartments((prev) => {
-        const newList = prev.filter((d) => String(d.id) !== String(deletedId));
-        ADMIN_DEPTS_MEM_CACHE.departments = newList;
-        safeSaveDeptsStorage(currentAdminId, newList);
-        return newList;
-      });
-
       clearDepartmentsCache();
-      setShowDeleteModal(false);
-      setSelectedDepartment(null);
 
       pushLocalNotification({
         titleKm: 'បានលុបដេប៉ាតឺម៉ង់',
@@ -433,15 +542,29 @@ const ManageDepartments = () => {
       });
     } catch (error) {
       console.error('Error deleting department:', error.response?.data || error);
+      // ❌ បើ Server លុបមិនបាន -> ដាក់កាតដេប៉ាតឺម៉ង់ត្រឡប់ចូលទីតាំងដើមវិញ និងបើក Modal ប្រាប់ Error
+      setDepartments((prev) => {
+        if (prev.some((d) => String(d.id) === String(deletedId))) return prev;
+        const restored = [...prev];
+        const insertAt =
+          originalIndex >= 0 && originalIndex <= restored.length
+            ? originalIndex
+            : restored.length;
+        restored.splice(insertAt, 0, targetDept);
+        ADMIN_DEPTS_MEM_CACHE.departments = restored;
+        safeSaveDeptsStorage(currentAdminId, restored);
+        return restored;
+      });
+
       const errMsg =
         error.response?.data?.message ||
         t(
           'មិនអាចលុបដេប៉ាតឺម៉ង់នេះបានទេ សូមពិនិត្យម្ដងទៀត!',
           'Failed to delete this department!'
         );
+      setSelectedDepartment(targetDept);
       setDeleteError(String(errMsg));
-    } finally {
-      setIsDeleting(false);
+      setShowDeleteModal(true);
     }
   };
 
@@ -460,6 +583,7 @@ const ManageDepartments = () => {
   };
 
   const openEditModal = (dept) => {
+    if (!dept || isTempDeptId(dept.id)) return;
     setFormError('');
     setEditingDepartment(dept);
     setFormData({

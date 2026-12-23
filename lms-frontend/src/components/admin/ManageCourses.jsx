@@ -236,6 +236,7 @@ const DEPT_CARD_THEMES = [
   },
 ];
 
+const isTempCourseId = (id) => String(id ?? '').startsWith('temp_');
 const getDepartmentDisplayName = (deptObjOrName) => {
   if (!deptObjOrName) return '—';
   const rawName =
@@ -828,7 +829,7 @@ const ManageCourses = () => {
     }
   };
 
-  const handleSubmit = async (e) => {
+ const handleSubmit = async (e) => {
     e.preventDefault();
     if (isSubmitting) return;
     setFormError('');
@@ -860,6 +861,23 @@ const ManageCourses = () => {
       return;
     }
 
+    // ✅ ឆែកកូដមុខវិជ្ជាស្ទួនភ្លាមៗ (0ms) មុននឹងបិទ Modal
+    const normalizedCode = payload.course_code.toLowerCase();
+    const isDupLocalCode = courses.some(
+      (c) =>
+        (c.course_code || '').trim().toLowerCase() === normalizedCode &&
+        (!editingCourse || String(c.id) !== String(editingCourse.id))
+    );
+    if (isDupLocalCode) {
+      setFormError(
+        t(
+          'កូដមុខវិជ្ជានេះមានក្នុងប្រព័ន្ធរួចហើយ!',
+          'This course code already exists!'
+        )
+      );
+      return;
+    }
+
     const matchedDept = departments.find(
       (d) => String(d.id) === String(payload.department_id)
     );
@@ -870,34 +888,80 @@ const ManageCourses = () => {
           String(tItem.user_id) === String(payload.teacher_id))
     );
 
-    setIsSubmitting(true);
-    try {
-      if (editingCourse) {
+    const formSnapshot = { ...formData };
+    const editingSnapshot = editingCourse;
+
+    // ------------------------------------------------------------------
+    // ករណីទី ១៖ កែប្រែមុខវិជ្ជា (0ms Instant Edit)
+    // ------------------------------------------------------------------
+    if (editingSnapshot) {
+      const optimisticUpdated = {
+        ...editingSnapshot,
+        ...payload,
+        department: matchedDept || editingSnapshot.department,
+        teacher: matchedTeacher || editingSnapshot.teacher,
+        teacher_profile: matchedTeacher || editingSnapshot.teacher_profile,
+      };
+
+      // ✅ អាប់ដេត UI + បិទ Modal ភ្លាមៗក្នុង 0ms
+      setShowModal(false);
+      resetForm();
+
+      setCourses((prev) => {
+        const newList = stripHeavyImages(
+          prev.map((c) =>
+            String(c.id) === String(editingSnapshot.id) ? optimisticUpdated : c
+          )
+        );
+        if (page === 1 && !debouncedSearch) {
+          ADMIN_COURSES_MEM_CACHE.lastSyncedAt = Date.now();
+          persistCoursesToAllCaches(currentAdminId, newList);
+        } else if (Array.isArray(ADMIN_COURSES_MEM_CACHE.courses)) {
+          const syncedCache = stripHeavyImages(
+            ADMIN_COURSES_MEM_CACHE.courses.map((c) =>
+              String(c.id) === String(editingSnapshot.id)
+                ? optimisticUpdated
+                : c
+            )
+          );
+          persistCoursesToAllCaches(currentAdminId, syncedCache);
+        }
+        return newList;
+      });
+
+      // ✅ ផ្ញើ API នៅផ្ទៃខាងក្រោយ
+      try {
         const response = await api.put(
-          `/admin/courses/${editingCourse.id}`,
+          `/admin/courses/${editingSnapshot.id}`,
           payload
         );
         const serverData = response.data?.data || response.data;
+        if (serverData && typeof serverData === 'object') {
+          const syncedCourse = {
+            ...optimisticUpdated,
+            ...serverData,
+            department:
+              serverData.department ||
+              matchedDept ||
+              editingSnapshot.department,
+            teacher:
+              serverData.teacher || matchedTeacher || editingSnapshot.teacher,
+          };
+          setCourses((prev) => {
+            const syncedList = stripHeavyImages(
+              prev.map((c) =>
+                String(c.id) === String(editingSnapshot.id) ? syncedCourse : c
+              )
+            );
+            if (page === 1 && !debouncedSearch) {
+              ADMIN_COURSES_MEM_CACHE.lastSyncedAt = Date.now();
+              persistCoursesToAllCaches(currentAdminId, syncedList);
+            }
+            return syncedList;
+          });
+        }
 
-        const updatedCourse = {
-          ...editingCourse,
-          ...payload,
-          ...(serverData && typeof serverData === 'object' ? serverData : {}),
-          department:
-            serverData?.department || matchedDept || editingCourse.department,
-          teacher:
-            serverData?.teacher || matchedTeacher || editingCourse.teacher,
-        };
-
-        setCourses((prev) => {
-          const newList = stripHeavyImages(
-            prev.map((c) => (c.id === editingCourse.id ? updatedCourse : c))
-          );
-          if (page === 1 && !debouncedSearch) {
-            persistCoursesToAllCaches(currentAdminId, newList);
-          }
-          return newList;
-        });
+        clearCoursesCache();
 
         pushLocalNotification({
           titleKm: 'បានកែប្រែមុខវិជ្ជាជោគជ័យ',
@@ -907,49 +971,119 @@ const ManageCourses = () => {
           category: 'course',
           link: '/courses',
         });
-      } else {
-        const response = await api.post('/admin/courses', payload);
-        const serverData = response.data?.data || response.data;
-
-        const newCourse = {
-          ...payload,
-          ...(serverData && typeof serverData === 'object'
-            ? serverData
-            : { id: Date.now() }),
-          department: serverData?.department || matchedDept || null,
-          teacher: serverData?.teacher || matchedTeacher || null,
-        };
-
-        const newMeta = { ...meta, total: (meta.total || 0) + 1 };
-        setMeta(newMeta);
-
+      } catch (error) {
+        console.error('Update course error:', error.response?.data || error);
+        // ❌ បើ Server បរាជ័យ -> ត្រឡប់ទិន្នន័យដើម និងបើក Modal ប្រាប់ Error វិញ
         setCourses((prev) => {
-          const newList = stripHeavyImages([newCourse, ...prev]).slice(
-            0,
-            perPage
+          const rolledBack = stripHeavyImages(
+            prev.map((c) =>
+              String(c.id) === String(editingSnapshot.id) ? editingSnapshot : c
+            )
           );
           if (page === 1 && !debouncedSearch) {
-            persistCoursesToAllCaches(currentAdminId, newList, newMeta);
+            persistCoursesToAllCaches(currentAdminId, rolledBack);
           }
-          return newList;
+          return rolledBack;
         });
 
-        pushLocalNotification({
-          titleKm: 'បានបង្កើតមុខវិជ្ជាថ្មីជោគជ័យ',
-          titleEn: 'New Course Created',
-          descKm: `មុខវិជ្ជា «${payload.course_name} (${payload.course_code})» ត្រូវបានបង្កើតថ្មី។`,
-          descEn: `Course "${payload.course_name} (${payload.course_code})" was created.`,
-          category: 'course',
-          link: '/courses',
-        });
+        const apiErrors = error.response?.data?.errors;
+        const firstValidationMsg = apiErrors
+          ? Object.values(apiErrors).flat()[0]
+          : null;
+        const errMsg =
+          firstValidationMsg ||
+          error.response?.data?.message ||
+          t(
+            'មិនអាចកែប្រែទិន្នន័យមុខវិជ្ជាបានទេ (លេខកូដមុខវិជ្ជាអាចស្ទួន)!',
+            'Could not update course data (course code may already exist)!'
+          );
+        setEditingCourse(editingSnapshot);
+        setFormData(formSnapshot);
+        setFormError(String(errMsg));
+        setShowModal(true);
       }
+      return;
+    }
+
+    // ------------------------------------------------------------------
+    // ករណីទី ២៖ បង្កើតមុខវិជ្ជាថ្មី (0ms Instant Create)
+    // ------------------------------------------------------------------
+    const tempId = `temp_crs_${Date.now()}`;
+    const optimisticNewCourse = {
+      ...payload,
+      id: tempId,
+      department: matchedDept || null,
+      teacher: matchedTeacher || null,
+      teacher_profile: matchedTeacher || null,
+    };
+
+    // ✅ បញ្ចូលលើតារាង + បិទ Modal ភ្លាមៗក្នុង 0ms
+    setShowModal(false);
+    resetForm();
+
+    const nextMeta = { ...meta, total: (meta.total || 0) + 1 };
+    setMeta(nextMeta);
+    ADMIN_COURSES_MEM_CACHE.meta = nextMeta;
+
+    setCourses((prev) => {
+      const newList = stripHeavyImages([optimisticNewCourse, ...prev]).slice(
+        0,
+        perPage
+      );
+      if (page === 1 && !debouncedSearch) {
+        ADMIN_COURSES_MEM_CACHE.courses = newList;
+        ADMIN_COURSES_MEM_CACHE.lastSyncedAt = Date.now();
+      }
+      return newList;
+    });
+
+    // ✅ ផ្ញើ API នៅផ្ទៃខាងក្រោយ រួចប្ដូរ tempId ទៅជា ID ពិតពី Database
+    try {
+      const response = await api.post('/admin/courses', payload);
+      const serverData = response.data?.data || response.data;
+      const createdCourse = {
+        ...optimisticNewCourse,
+        ...(serverData && typeof serverData === 'object' ? serverData : {}),
+        department: serverData?.department || matchedDept || null,
+        teacher: serverData?.teacher || matchedTeacher || null,
+      };
+
+      setCourses((prev) => {
+        const syncedList = stripHeavyImages(
+          prev.map((c) => (c.id === tempId ? createdCourse : c))
+        );
+        if (page === 1 && !debouncedSearch) {
+          ADMIN_COURSES_MEM_CACHE.lastSyncedAt = Date.now();
+          persistCoursesToAllCaches(currentAdminId, syncedList, nextMeta);
+        }
+        return syncedList;
+      });
 
       clearCoursesCache();
-      setShowModal(false);
-      resetForm();
-      fetchCourses(true);
+
+      pushLocalNotification({
+        titleKm: 'បានបង្កើតមុខវិជ្ជាថ្មីជោគជ័យ',
+        titleEn: 'New Course Created',
+        descKm: `មុខវិជ្ជា «${payload.course_name} (${payload.course_code})» ត្រូវបានបង្កើតថ្មី។`,
+        descEn: `Course "${payload.course_name} (${payload.course_code})" was created.`,
+        category: 'course',
+        link: '/courses',
+      });
     } catch (error) {
-      console.error('Submit error:', error.response?.data || error);
+      console.error('Create course error:', error.response?.data || error);
+      // ❌ បើ Server បរាជ័យ -> ដកជួរ tempId ចេញ និងបើក Modal ប្រាប់ Error វិញ
+      setCourses((prev) => {
+        const rolledBack = prev.filter((c) => c.id !== tempId);
+        if (page === 1 && !debouncedSearch) {
+          ADMIN_COURSES_MEM_CACHE.courses = rolledBack;
+        }
+        return rolledBack;
+      });
+      setMeta((prev) => ({
+        ...prev,
+        total: Math.max(0, (prev.total || 1) - 1),
+      }));
+
       const apiErrors = error.response?.data?.errors;
       const firstValidationMsg = apiErrors
         ? Object.values(apiErrors).flat()[0]
@@ -961,52 +1095,59 @@ const ManageCourses = () => {
           'មិនអាចរក្សាទុកទិន្នន័យមុខវិជ្ជាបានទេ (លេខកូដមុខវិជ្ជាអាចស្ទួន)!',
           'Could not save course data (course code may already exist)!'
         );
+      setEditingCourse(null);
+      setFormData(formSnapshot);
       setFormError(String(errMsg));
-    } finally {
-      setIsSubmitting(false);
+      setShowModal(true);
     }
   };
 
   const handleDeleteClick = (course) => {
+    if (!course || isTempCourseId(course.id)) return;
     setDeleteNotice('');
     setCourseToDelete(course);
     setShowDeleteModal(true);
   };
 
- const confirmDelete = async () => {
-    if (!courseToDelete || isDeleting) return;
+const confirmDelete = async () => {
+    if (!courseToDelete || isTempCourseId(courseToDelete.id)) return;
 
-    const deletedId = courseToDelete.id;
-    const deletedName = courseToDelete.course_name;
+    const targetCourse = courseToDelete;
+    const deletedId = targetCourse.id;
+    const deletedName = targetCourse.course_name;
+    const originalIndex = courses.findIndex(
+      (c) => String(c.id) === String(deletedId)
+    );
 
-    setIsDeleting(true);
+    // ✅ បិទ Modal និងដកមុខវិជ្ជាចេញពីតារាងភ្លាមៗក្នុង 0ms
+    setShowDeleteModal(false);
+    setCourseToDelete(null);
     setDeleteNotice('');
 
+    const newMeta = {
+      ...meta,
+      total: Math.max(0, (meta.total || 1) - 1),
+    };
+    setMeta(newMeta);
+
+    setCourses((prev) => {
+      const newList = prev.filter((c) => String(c.id) !== String(deletedId));
+      if (page === 1 && !debouncedSearch) {
+        ADMIN_COURSES_MEM_CACHE.lastSyncedAt = Date.now();
+        persistCoursesToAllCaches(currentAdminId, newList, newMeta);
+      } else if (Array.isArray(ADMIN_COURSES_MEM_CACHE.courses)) {
+        const syncedCache = ADMIN_COURSES_MEM_CACHE.courses.filter(
+          (c) => String(c.id) !== String(deletedId)
+        );
+        persistCoursesToAllCaches(currentAdminId, syncedCache, newMeta);
+      }
+      return newList;
+    });
+
+    // ✅ លុបលើ Server នៅផ្ទៃខាងក្រោយ
     try {
       await api.delete(`/admin/courses/${deletedId}`);
-
-      const newMeta = {
-        ...meta,
-        total: Math.max(0, (meta.total || 1) - 1),
-      };
-      setMeta(newMeta);
-
-      setCourses((prev) => {
-        const newList = prev.filter((c) => String(c.id) !== String(deletedId));
-        if (page === 1 && !debouncedSearch) {
-          persistCoursesToAllCaches(currentAdminId, newList, newMeta);
-        } else if (Array.isArray(ADMIN_COURSES_MEM_CACHE.courses)) {
-          const syncedCache = ADMIN_COURSES_MEM_CACHE.courses.filter(
-            (c) => String(c.id) !== String(deletedId)
-          );
-          persistCoursesToAllCaches(currentAdminId, syncedCache, newMeta);
-        }
-        return newList;
-      });
-
       clearCoursesCache();
-      setShowDeleteModal(false);
-      setCourseToDelete(null);
 
       pushLocalNotification({
         titleKm: 'បានលុបមុខវិជ្ជាចេញពីប្រព័ន្ធ',
@@ -1018,6 +1159,23 @@ const ManageCourses = () => {
       });
     } catch (error) {
       console.error('Delete course error:', error.response?.data || error);
+      // ❌ បើ Server លុបមិនបាន -> ដាក់មុខវិជ្ជាត្រឡប់ចូលទីតាំងដើមវិញ និងបើក Modal ប្រាប់ Error
+      const restoredMeta = { ...newMeta, total: (newMeta.total || 0) + 1 };
+      setMeta(restoredMeta);
+
+      setCourses((prev) => {
+        if (prev.some((c) => String(c.id) === String(deletedId))) return prev;
+        const restored = [...prev];
+        const insertAt =
+          originalIndex >= 0 && originalIndex <= restored.length
+            ? originalIndex
+            : 0;
+        restored.splice(insertAt, 0, targetCourse);
+        if (page === 1 && !debouncedSearch) {
+          persistCoursesToAllCaches(currentAdminId, restored, restoredMeta);
+        }
+        return restored;
+      });
 
       const errMsg =
         error.response?.data?.message ||
@@ -1025,9 +1183,9 @@ const ManageCourses = () => {
           'មិនអាចលុបមុខវិជ្ជានេះបានទេ សូមពិនិត្យម្ដងទៀត!',
           'Failed to delete this course!'
         );
+      setCourseToDelete(targetCourse);
       setDeleteNotice(String(errMsg));
-    } finally {
-      setIsDeleting(false);
+      setShowDeleteModal(true);
     }
   };
 
@@ -1054,6 +1212,7 @@ const ManageCourses = () => {
   };
 
   const openEditModal = (course) => {
+    if (!course || isTempCourseId(course.id)) return;
     setFormError('');
     setEditingCourse(course);
     if (!teachers || teachers.length === 0) {
@@ -1440,8 +1599,8 @@ const ManageCourses = () => {
     reader.readAsArrayBuffer(file);
   };
 
-  const handleConfirmImport = async () => {
-    if (isImporting) return;
+ const handleConfirmImport = async () => {
+    if (!importPreview || importPreview.length === 0 || isImporting) return;
     const validItems = importPreview
       .filter((r) => r.isValid)
       .map((r) => r.data);
@@ -1449,8 +1608,46 @@ const ManageCourses = () => {
       return;
     }
 
-    setIsImporting(true);
+    const previewSnapshot = [...importPreview];
+    const fileNameSnapshot = selectedFileName;
+    const tempBatchPrefix = `temp_imp_${Date.now()}_`;
+
+    // ✅ បង្កើតជួរបណ្ដោះអាសន្នដើម្បីបង្ហាញលើតារាងភ្លាមៗក្នុង 0ms
+    const optimisticRows = validItems.map((item, idx) => {
+      const matchedDept =
+        departments.find((d) => String(d.id) === String(item.department_id)) ||
+        null;
+      const matchedTeacher =
+        teachers.find(
+          (tItem) =>
+            String(tItem.id) === String(item.teacher_id) ||
+            (tItem.user_id && String(tItem.user_id) === String(item.teacher_id))
+        ) || null;
+
+      return {
+        ...item,
+        id: `${tempBatchPrefix}${idx}`,
+        department: matchedDept,
+        teacher: matchedTeacher,
+        teacher_profile: matchedTeacher,
+      };
+    });
+
+    // ✅ បិទ Modal និងបង្ហាញមុខវិជ្ជាថ្មីលើតារាងភ្លាមៗក្នុង 0ms
+    setShowImportModal(false);
+    setImportPreview([]);
+    setSelectedFileName('');
     setImportError('');
+
+    setCourses((prev) =>
+      stripHeavyImages([...optimisticRows, ...prev]).slice(0, perPage)
+    );
+    setMeta((prev) => ({
+      ...prev,
+      total: (prev.total || 0) + optimisticRows.length,
+    }));
+
+    // ✅ បញ្ជូនទៅ Backend នៅផ្ទៃខាងក្រោយ
     try {
       const results = await Promise.allSettled(
         validItems.map((coursePayload) =>
@@ -1460,31 +1657,69 @@ const ManageCourses = () => {
       const successCount = results.filter(
         (r) => r.status === 'fulfilled'
       ).length;
+      const failedCount = validItems.length - successCount;
 
-      clearCoursesCache();
+      if (successCount === 0) {
+        // ❌ បើបរាជ័យទាំងអស់ -> ដកជួរបណ្ដោះអាសន្នចេញ និងបើក Modal ប្រាប់ Error
+        setCourses((prev) =>
+          prev.filter((c) => !String(c.id).startsWith(tempBatchPrefix))
+        );
+        setMeta((prev) => ({
+          ...prev,
+          total: Math.max(0, (prev.total || 0) - optimisticRows.length),
+        }));
 
-      if (successCount > 0) {
-        pushLocalNotification({
-          titleKm: 'បាននាំចូលមុខវិជ្ជាពី Excel',
-          titleEn: 'Courses Imported from Excel',
-          descKm: `មុខវិជ្ជាចំនួន ${successCount} ត្រូវបាននាំចូលទៅក្នុងប្រព័ន្ធជោគជ័យ។`,
-          descEn: `${successCount} courses were imported successfully.`,
-          category: 'import',
-          link: '/courses',
-        });
+        const firstErr = results.find((r) => r.status === 'rejected')?.reason;
+        const apiErrors = firstErr?.response?.data?.errors;
+        const firstValidationMsg = apiErrors
+          ? Object.values(apiErrors).flat()[0]
+          : null;
+        const errMsg =
+          firstValidationMsg ||
+          firstErr?.response?.data?.message ||
+          t('មានបញ្ហាក្នុងការនាំចូលមុខវិជ្ជា!', 'Error importing courses!');
+
+        setImportPreview(previewSnapshot);
+        setSelectedFileName(fileNameSnapshot);
+        setImportError(String(errMsg));
+        setShowImportModal(true);
+        return;
       }
 
-      setShowImportModal(false);
-      setImportPreview([]);
-      setSelectedFileName('');
-      await fetchCourses(true);
+      clearCoursesCache();
+      ADMIN_COURSES_MEM_CACHE.lastSyncedAt = 0;
+
+      pushLocalNotification({
+        titleKm: 'បាននាំចូលមុខវិជ្ជាពី Excel',
+        titleEn: 'Courses Imported from Excel',
+        descKm: `មុខវិជ្ជាចំនួន ${successCount} ត្រូវបាននាំចូលទៅក្នុងប្រព័ន្ធជោគជ័យ${
+          failedCount > 0 ? ` (បរាជ័យ ${failedCount})` : ''
+        }។`,
+        descEn: `${successCount} courses were imported successfully${
+          failedCount > 0 ? ` (${failedCount} failed)` : ''
+        }.`,
+        category: 'import',
+        link: '/courses',
+      });
+
+      // ✅ ទាញ ID ពិតពី Database មកជំនួសស្ងៀមៗនៅផ្ទៃខាងក្រោយ
+      fetchCourses(true);
     } catch (error) {
       console.error('Import courses error:', error);
+      setCourses((prev) =>
+        prev.filter((c) => !String(c.id).startsWith(tempBatchPrefix))
+      );
+      setMeta((prev) => ({
+        ...prev,
+        total: Math.max(0, (prev.total || 0) - optimisticRows.length),
+      }));
+
+      setImportPreview(previewSnapshot);
+      setSelectedFileName(fileNameSnapshot);
       setImportError(
         t('មានបញ្ហាក្នុងការនាំចូលមុខវិជ្ជា!', 'Error importing courses!')
       );
-    } finally {
-      setIsImporting(false);
+      setShowImportModal(true);
     }
   };
 
