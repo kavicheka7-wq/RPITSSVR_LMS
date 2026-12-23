@@ -497,15 +497,44 @@ const ManageDepartments = () => {
     }
   };
 
+  
+
+  const activeDeleteDept = useMemo(() => {
+    if (!selectedDepartment) return null;
+    return (
+      departments.find((d) => String(d.id) === String(selectedDepartment.id)) ||
+      selectedDepartment
+    );
+  }, [departments, selectedDepartment]);
+
+  const selectedDeptLinkedInfo = useMemo(() => {
+    const teachersCount = Number(activeDeleteDept?.teachers_count || 0);
+    const studentsCount = Number(activeDeleteDept?.students_count || 0);
+    const coursesCount = Number(activeDeleteDept?.courses_count || 0);
+    const hasLinkedData =
+      teachersCount > 0 || studentsCount > 0 || coursesCount > 0;
+    return { teachersCount, studentsCount, coursesCount, hasLinkedData };
+  }, [activeDeleteDept]);
+
   const handleDeleteClick = (dept) => {
     if (!dept || isTempDeptId(dept.id)) return;
     setDeleteError('');
     setSelectedDepartment(dept);
     setShowDeleteModal(true);
+
+    // ✅ Sync ស្ងៀមៗនៅផ្ទៃខាងក្រោយ ក្រែងលោបងទើបលុបសិស្ស/គ្រូ/មុខវិជ្ជានៅទំព័រផ្សេងរួចថ្មីៗ
+    if (
+      Number(dept.teachers_count || 0) > 0 ||
+      Number(dept.students_count || 0) > 0 ||
+      Number(dept.courses_count || 0) > 0
+    ) {
+      fetchDepartments(true);
+    }
   };
 
  const confirmDelete = async () => {
     if (!selectedDepartment || isTempDeptId(selectedDepartment.id)) return;
+    if (selectedDeptLinkedInfo.hasLinkedData) return;
 
     const targetDept = selectedDepartment;
     const deletedId = targetDept.id;
@@ -997,7 +1026,7 @@ const ManageDepartments = () => {
               )}{' '}
               «
               <span className="dept-text-primary font-extrabold text-gray-900">
-                {getDepartmentDisplayName(selectedDepartment)}
+                {getDepartmentDisplayName(activeDeleteDept)}
               </span>
               » {t('នេះមែនទេ?', 'this department?')}
             </p>
@@ -1009,11 +1038,60 @@ const ManageDepartments = () => {
                   {deleteError}
                 </p>
               </div>
+            ) : selectedDeptLinkedInfo.hasLinkedData ? (
+              <div className="dept-warning-box mb-6 p-3.5 bg-rose-50 border border-rose-200 rounded-xl space-y-2.5 text-rose-600 animate-fadeIn">
+                <div className="flex items-start gap-2">
+                  <ExclamationCircleIcon className="h-5 w-5 shrink-0 mt-0.5" />
+                  <p className="text-xs font-extrabold leading-relaxed">
+                    {t(
+                      'មិនអាចលុបដេប៉ាតឺម៉ង់នេះបានទេ! នៅមានទិន្នន័យជាប់ក្នុងដេប៉ាតឺម៉ង់នេះ៖',
+                      'Cannot delete this department! Linked data still exists:'
+                    )}
+                  </p>
+                </div>
+
+                <div className="flex flex-wrap gap-1.5 pl-7">
+                  {selectedDeptLinkedInfo.teachersCount > 0 && (
+                    <span className="dept-badge-purple inline-flex items-center gap-1 px-2.5 py-1 rounded-lg text-[11px] font-extrabold bg-purple-50 text-purple-700 border border-purple-200">
+                      <AcademicCapIcon className="h-3.5 w-3.5 shrink-0" />
+                      <span>
+                        {selectedDeptLinkedInfo.teachersCount}{' '}
+                        {t('គ្រូ', 'Teachers')}
+                      </span>
+                    </span>
+                  )}
+                  {selectedDeptLinkedInfo.studentsCount > 0 && (
+                    <span className="dept-badge-emerald inline-flex items-center gap-1 px-2.5 py-1 rounded-lg text-[11px] font-extrabold bg-emerald-50 text-emerald-700 border border-emerald-200">
+                      <UserGroupIcon className="h-3.5 w-3.5 shrink-0" />
+                      <span>
+                        {selectedDeptLinkedInfo.studentsCount}{' '}
+                        {t('សិស្ស', 'Students')}
+                      </span>
+                    </span>
+                  )}
+                  {selectedDeptLinkedInfo.coursesCount > 0 && (
+                    <span className="dept-badge-amber inline-flex items-center gap-1 px-2.5 py-1 rounded-lg text-[11px] font-extrabold bg-amber-50 text-amber-700 border border-amber-200">
+                      <BookOpenIcon className="h-3.5 w-3.5 shrink-0" />
+                      <span>
+                        {selectedDeptLinkedInfo.coursesCount}{' '}
+                        {t('មុខវិជ្ជា', 'Courses')}
+                      </span>
+                    </span>
+                  )}
+                </div>
+
+                <p className="text-[11px] font-semibold pl-7 opacity-90 leading-relaxed">
+                  {t(
+                    'សូមផ្លាស់ប្តូរ ឬលុបទិន្នន័យខាងលើចេញជាមុនសិន ទើបអាចលុបដេប៉ាតឺម៉ង់នេះបាន។',
+                    'Please reassign or remove the items above first before deleting this department.'
+                  )}
+                </p>
+              </div>
             ) : (
               <div className="dept-warning-box mb-6 text-rose-500 text-xs font-bold bg-rose-50 p-3 rounded-lg border border-rose-100">
                 {t(
-                  '* ការលុបនេះអាចប៉ះពាល់ដល់ទិន្នន័យគ្រូ សិស្ស និងមុខវិជ្ជាដែលពាក់ព័ន្ធ។',
-                  '* Deleting this will affect associated teachers, students, and courses.'
+                  '* ការលុបនេះនឹងលុបដេប៉ាតឺម៉ង់នេះចេញពីប្រព័ន្ធជាអចិន្ត្រៃយ៍។',
+                  '* This action will permanently delete this department from the system.'
                 )}
               </div>
             )}
@@ -1034,8 +1112,8 @@ const ManageDepartments = () => {
               <button
                 type="button"
                 onClick={confirmDelete}
-                disabled={isDeleting}
-                className="px-5 py-2.5 text-sm font-bold text-white bg-rose-600 rounded-xl hover:bg-rose-700 transition-colors shadow-md cursor-pointer disabled:opacity-50 inline-flex items-center gap-2"
+                disabled={isDeleting || selectedDeptLinkedInfo.hasLinkedData}
+                className="px-5 py-2.5 text-sm font-bold text-white bg-rose-600 rounded-xl hover:bg-rose-700 transition-colors shadow-md cursor-pointer disabled:opacity-45 disabled:cursor-not-allowed inline-flex items-center gap-2"
               >
                 {isDeleting && (
                   <ArrowPathIcon className="h-4 w-4 animate-spin" />
