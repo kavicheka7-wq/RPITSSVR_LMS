@@ -75,6 +75,37 @@ const readStorageJson = (key, fallback) => {
   }
 };
 
+const isTempId = (id) => String(id ?? '').startsWith('temp_');
+
+// ✅ លុបជួរ temp_, file_data (Base64 ធំៗ) និង blob: URL ចេញមុន Save ចូល Storage
+const stripHeavyAssignmentsForCache = (list) => {
+  if (!Array.isArray(list)) return [];
+  return list
+    .filter((asg) => asg && !isTempId(asg.id))
+    .map((asg) => {
+      if (typeof asg !== 'object') return asg;
+      const { file_data, ...copy } = asg;
+      if (typeof copy.file_path === 'string' && copy.file_path.startsWith('blob:')) {
+        copy.file_path = null;
+      }
+      return copy;
+    });
+};
+
+const safeSaveAssignmentsCache = (uid, list) => {
+  runWhenIdle(() => {
+    const slim = stripHeavyAssignmentsForCache(list);
+    try {
+      const str = JSON.stringify(slim);
+      try {
+        sessionStorage.setItem(getAssignmentsCacheKey(uid), str);
+      } catch {}
+      localStorage.setItem(getAssignmentsCacheKey(uid), str);
+      localStorage.setItem(CACHE_KEY_SHARED_ASSIGNMENTS, str);
+    } catch {}
+  });
+};
+
 const stripHeavyStudentsForCache = (list) => {
   if (!Array.isArray(list)) return [];
   return list.map((stu) => {
@@ -267,35 +298,44 @@ const toComparableTimeMs = (val) => {
 const detectStudentYearNum = (student) => {
   if (!student) return null;
 
-  const rawBatch = (
+  const normalizeText = (val) =>
+    (val ?? '')
+      .toString()
+      .replace(/[\u200B-\u200D\uFEFF]/g, '')
+      .replace(/[០-៩]/g, (ch) => String('០១២៣៤៥៦៧៨៩'.indexOf(ch)))
+      .toLowerCase()
+      .trim();
+
+  const rawBatch = normalizeText(
     student.batch_year ??
-    student.year ??
-    student.academic_year ??
-    student.student?.batch_year ??
-    student.student?.year ??
-    ''
-  )
-    .toString()
-    .toLowerCase()
-    .trim();
+      student.year ??
+      student.academic_year ??
+      student.study_year ??
+      student.year_level ??
+      student.student?.batch_year ??
+      student.student?.year ??
+      student.student?.academic_year ??
+      student.student_profile?.batch_year ??
+      student.student_profile?.year ??
+      ''
+  );
 
-  if (/ឆ្នាំទី\s*(?:៤|4)|year\s*(?:4|៤)|\by4\b/.test(rawBatch)) return '4';
-  if (/ឆ្នាំទី\s*(?:៣|3)|year\s*(?:3|៣)|\by3\b/.test(rawBatch)) return '3';
-  if (/ឆ្នាំទី\s*(?:២|2)|year\s*(?:2|២)|\by2\b/.test(rawBatch)) return '2';
-  if (/ឆ្នាំទី\s*(?:១|1)|year\s*(?:1|១)|\by1\b/.test(rawBatch)) return '1';
+  let m =
+    rawBatch.match(/ឆ្នាំ\s*(?:ទី)?\s*([1-4])/) ||
+    rawBatch.match(/(?:year|yr)[\s\-_]*([1-4])/) ||
+    rawBatch.match(/(?:^|[\s\-_(])y([1-4])(?:$|[\s\-_)])/) ||
+    rawBatch.match(/\b([1-4])(?:st|nd|rd|th)\b/) ||
+    rawBatch.match(/^([1-4])$/);
+  if (m) return m[1];
 
-  if (rawBatch === '4' || rawBatch === '៤') return '4';
-  if (rawBatch === '3' || rawBatch === '៣') return '3';
-  if (rawBatch === '2' || rawBatch === '២') return '2';
-  if (rawBatch === '1' || rawBatch === '១') return '1';
-
-  const rawCode = (student.student_code ?? student.student?.student_code ?? '')
-    .toString()
-    .toLowerCase();
-  if (/\by4\b|-y4-/.test(rawCode)) return '4';
-  if (/\by3\b|-y3-/.test(rawCode)) return '3';
-  if (/\by2\b|-y2-/.test(rawCode)) return '2';
-  if (/\by1\b|-y1-/.test(rawCode)) return '1';
+  const rawCode = normalizeText(
+    student.student_code ??
+      student.student?.student_code ??
+      student.student_profile?.student_code ??
+      ''
+  );
+  m = rawCode.match(/(?:^|[\s\-_(])y([1-4])(?:$|[\s\-_)])/);
+  if (m) return m[1];
 
   return null;
 };
@@ -317,6 +357,12 @@ const extractStudentCourseIds = (student) => {
       if (cid != null && typeof cid !== 'object') ids.add(String(cid));
     });
   }
+  if (Array.isArray(student.enrolled_courses)) {
+    student.enrolled_courses.forEach((c) => {
+      const cid = c?.id ?? c?.course_id ?? c?.pivot?.course_id ?? c;
+      if (cid != null && typeof cid !== 'object') ids.add(String(cid));
+    });
+  }
   if (Array.isArray(student.enrollments)) {
     student.enrollments.forEach((e) => {
       const cid = e?.course_id ?? e?.course?.id ?? e;
@@ -334,14 +380,29 @@ const isStudentEnrolledInCourse = (student, courseId, courseMap) => {
   if (directCourseIds.includes(cid)) return true;
 
   const mappedIds = courseMap?.[cid];
-  if (Array.isArray(mappedIds)) {
-    return (
-      mappedIds.includes(Number(student.id)) ||
-      mappedIds.includes(String(student.id)) ||
-      (student.user_id &&
-        (mappedIds.includes(Number(student.user_id)) ||
-          mappedIds.includes(String(student.user_id))))
+  if (Array.isArray(mappedIds) && mappedIds.length > 0) {
+    const candidateStudentIds = [
+      student.id,
+      student.user_id,
+      student.student_id,
+      student.student?.id,
+      student.student?.user_id,
+      student.student_profile?.id,
+      student.student_profile?.user_id,
+      student.user?.id,
+    ]
+      .filter((v) => v !== undefined && v !== null && v !== '')
+      .map((v) => String(v));
+
+    const mappedStrSet = new Set(
+      mappedIds.map((item) =>
+        typeof item === 'object' && item !== null
+          ? String(item.student_id ?? item.user_id ?? item.id ?? '')
+          : String(item)
+      )
     );
+
+    return candidateStudentIds.some((sid) => mappedStrSet.has(sid));
   }
 
   return false;
@@ -405,6 +466,7 @@ export default function TeacherManageAssignments() {
   const [failedAvatars, setFailedAvatars] = useState({});
   const abortControllerRef = useRef(null);
   const isBusyRef = useRef(false);
+  const pendingBgSyncRef = useRef(0);
 
   const initialRouteCourseId =
     searchParams.get('course_id') || location.state?.courseId || '';
@@ -505,6 +567,8 @@ export default function TeacherManageAssignments() {
   const [showAddModal, setShowAddModal] = useState(false);
   const [editingAssignment, setEditingAssignment] = useState(null);
   const [isSubmitting, setIsSubmitting] = useState(false);
+  const [formError, setFormError] = useState('');
+  const [deleteError, setDeleteError] = useState('');
 
   // ✅ ស្ថានភាពសម្រាប់ឯកសារភ្ជាប់កិច្ចការ (PDF / Word / Excel / PPT / Image / ZIP)
   const [assignmentFile, setAssignmentFile] = useState(null);
@@ -599,7 +663,7 @@ export default function TeacherManageAssignments() {
 
   const fetchAllAssignmentsData = useCallback(
     async (forceRefresh = false) => {
-      if (isBusyRef.current) return;
+      if (isBusyRef.current || pendingBgSyncRef.current > 0) return;
 
       if (!forceRefresh) {
         const cachedAsg = readStorageJson(getAssignmentsCacheKey(currentTeacherId), null);
@@ -633,7 +697,7 @@ export default function TeacherManageAssignments() {
         ASSIGNMENTS_MEM_CACHE.assignments.length > 0 &&
         Array.isArray(ASSIGNMENTS_MEM_CACHE.courses) &&
         ASSIGNMENTS_MEM_CACHE.courses.length > 0 &&
-        now - ASSIGNMENTS_MEM_CACHE.lastSyncedAt < 2000
+        now - ASSIGNMENTS_MEM_CACHE.lastSyncedAt < 10000
       ) {
         return;
       }
@@ -650,7 +714,7 @@ export default function TeacherManageAssignments() {
         .then((asgRes) => {
           if (
             controller.signal.aborted ||
-            isBusyRef.current ||
+           isBusyRef.current || pendingBgSyncRef.current > 0 ||
             asgRes.data?.error_debug
           ) {
             return;
@@ -667,14 +731,7 @@ export default function TeacherManageAssignments() {
           if (hasChanged) {
             setAssignments(validAssignments);
             ASSIGNMENTS_MEM_CACHE.assignments = validAssignments;
-            runWhenIdle(() => {
-              try {
-                const str = JSON.stringify(validAssignments);
-                sessionStorage.setItem(getAssignmentsCacheKey(currentTeacherId), str);
-                localStorage.setItem(getAssignmentsCacheKey(currentTeacherId), str);
-                localStorage.setItem(CACHE_KEY_SHARED_ASSIGNMENTS, str);
-              } catch {}
-            });
+            safeSaveAssignmentsCache(currentTeacherId, validAssignments);
           }
         })
         .catch((error) => {
@@ -771,17 +828,22 @@ export default function TeacherManageAssignments() {
       if (
         document.visibilityState === 'visible' &&
         !isBusyRef.current &&
-        Date.now() - ASSIGNMENTS_MEM_CACHE.lastSyncedAt > 2000
+        pendingBgSyncRef.current === 0 &&
+        Date.now() - ASSIGNMENTS_MEM_CACHE.lastSyncedAt > 5000
       ) {
         fetchAllAssignmentsData(true);
       }
     };
 
     const syncInterval = setInterval(() => {
-      if (document.visibilityState === 'visible' && !isBusyRef.current) {
+      if (
+        document.visibilityState === 'visible' &&
+        !isBusyRef.current &&
+        pendingBgSyncRef.current === 0
+      ) {
         fetchAllAssignmentsData(true);
       }
-    }, 10000);
+    }, 60000);
 
     window.addEventListener('focus', handleVisibilityOrFocus);
     document.addEventListener('visibilitychange', handleVisibilityOrFocus);
@@ -877,19 +939,58 @@ export default function TeacherManageAssignments() {
         if (normShift) shiftsSet.add(normShift);
       });
 
-      let primaryYear = detectStudentYearNum({
-        batch_year: `${course.course_name || ''} ${course.course_code || ''} ${
-          course.description || ''
-        } ${course.year || ''}`,
-      });
-
-      if (!primaryYear) {
-        const sortedYears = Object.keys(yearFreq);
-        if (sortedYears.length > 0) {
-          primaryYear = sortedYears.reduce((a, b) => (yearFreq[a] >= yearFreq[b] ? a : b));
-        } else {
-          primaryYear = '1';
+      // Fallback៖ បើ course មាន students ឬ enrollments ភ្ជាប់មកស្រាប់ពី API
+      if (Object.keys(yearFreq).length === 0) {
+        if (Array.isArray(course.students)) {
+          course.students.forEach((s) => {
+            const y = detectStudentYearNum(s);
+            if (y) yearFreq[y] = (yearFreq[y] || 0) + 1;
+            const normShift = normalizeShiftKey(s.study_shift);
+            if (normShift) shiftsSet.add(normShift);
+          });
         }
+        if (Array.isArray(course.enrollments)) {
+          course.enrollments.forEach((enr) => {
+            const stu = enr?.student || enr?.user || enr;
+            const y = detectStudentYearNum(stu);
+            if (y) yearFreq[y] = (yearFreq[y] || 0) + 1;
+            const normShift = normalizeShiftKey(stu?.study_shift);
+            if (normShift) shiftsSet.add(normShift);
+          });
+        }
+      }
+
+      const backendYears = Array.isArray(course.enrolled_years)
+        ? course.enrolled_years
+            .map((y) => String(y))
+            .filter((y) => ['1', '2', '3', '4'].includes(y))
+        : [];
+
+      const enrolledYears =
+        Object.keys(yearFreq).length > 0
+          ? Object.keys(yearFreq).sort()
+          : Array.from(new Set(backendYears)).sort();
+
+      // ✅ ទី១៖ ដាក់អាទិភាពលើឆ្នាំសិក្សារបស់សិស្សដែលបានចុះឈ្មោះរៀនពិតប្រាកដមុនគេ
+      let primaryYear = null;
+      if (Object.keys(yearFreq).length > 0) {
+        primaryYear = enrolledYears.reduce((a, b) =>
+          (yearFreq[a] || 0) >= (yearFreq[b] || 0) ? a : b
+        );
+      } else if (
+        course.primary_year &&
+        ['1', '2', '3', '4'].includes(String(course.primary_year))
+      ) {
+        primaryYear = String(course.primary_year);
+      } else if (enrolledYears.length > 0) {
+        primaryYear = enrolledYears[0];
+      }
+
+      // ✅ ទី២៖ បើមិនទាន់មានសិស្សចុះឈ្មោះទេ ទើបឆែកលេខឆ្នាំពីឈ្មោះ ឬកូដមុខវិជ្ជា (មិនបង្ខំដាក់ឆ្នាំទី១)
+      if (!primaryYear) {
+        primaryYear = detectStudentYearNum({
+          batch_year: `${course.year || ''} ${course.course_code || ''} ${course.course_name || ''}`,
+        });
       }
 
       if (shiftsSet.size === 0) {
@@ -911,8 +1012,14 @@ export default function TeacherManageAssignments() {
       return {
         ...course,
         enrolledCount: enrolledList.length,
-        primaryYear: String(primaryYear),
-        yearsList: [String(primaryYear)],
+        enrolledYears,
+        primaryYear: primaryYear ? String(primaryYear) : null,
+        yearsList:
+          enrolledYears.length > 0
+            ? enrolledYears
+            : primaryYear
+            ? [String(primaryYear)]
+            : [],
         shiftsList: Array.from(shiftsSet),
       };
     });
@@ -936,12 +1043,17 @@ export default function TeacherManageAssignments() {
     [allStudents, courseMap]
   );
 
+  // ✅ ទាញយកតែមុខវិជ្ជាដែលត្រូវនឹងឆ្នាំនោះពិតប្រាកដ (មិនបង្ហាញមុខវិជ្ជាឆ្នាំផ្សេងទេ)
   const getCoursesForYearKey = useCallback(
     (yearKey) => {
       if (!yearKey || yearKey === 'all') return enrichedCourses;
       const targetYear = String(yearKey);
-      const matched = enrichedCourses.filter((course) => String(course.primaryYear) === targetYear);
-      return matched.length > 0 ? matched : enrichedCourses;
+      return enrichedCourses.filter((course) => {
+        if (Array.isArray(course.enrolledYears) && course.enrolledYears.length > 0) {
+          return course.enrolledYears.includes(targetYear);
+        }
+        return course.primaryYear === targetYear;
+      });
     },
     [enrichedCourses]
   );
@@ -954,18 +1066,27 @@ export default function TeacherManageAssignments() {
   const modalAvailableCourses = useMemo(() => {
     if (selectedYear !== 'all' && selectedYear !== '') {
       const yearCourses = getCoursesForYearKey(selectedYear);
+      const baseList =
+        yearCourses.length > 0
+          ? yearCourses
+          : enrichedCourses.filter(
+              (c) =>
+                !c.primaryYear &&
+                (!Array.isArray(c.enrolledYears) || c.enrolledYears.length === 0)
+            );
+
       if (editingAssignment && editingAssignment.course_id) {
-        const exists = yearCourses.some(
+        const exists = baseList.some(
           (c) => String(c.id) === String(editingAssignment.course_id)
         );
         if (!exists) {
           const currentCourseObj = enrichedCourses.find(
             (c) => String(c.id) === String(editingAssignment.course_id)
           );
-          if (currentCourseObj) return [currentCourseObj, ...yearCourses];
+          if (currentCourseObj) return [currentCourseObj, ...baseList];
         }
       }
-      return yearCourses;
+      return baseList;
     }
 
     if (editingAssignment && editingAssignment.course_id) {
@@ -987,16 +1108,23 @@ export default function TeacherManageAssignments() {
     counts.all = assignments.length;
     assignments.forEach((asg) => {
       const matchedCourse = enrichedCourses.find((c) => String(c.id) === String(asg.course_id));
-      const py = matchedCourse?.primaryYear
-        ? String(matchedCourse.primaryYear)
-        : detectStudentYearNum({
-            batch_year: `${asg.course?.course_name || ''} ${
-              asg.course?.course_code || ''
-            } ${asg.title || ''}`,
-          }) || '1';
+      const yearsToCount =
+        Array.isArray(matchedCourse?.enrolledYears) && matchedCourse.enrolledYears.length > 0
+          ? matchedCourse.enrolledYears
+          : matchedCourse?.primaryYear
+          ? [String(matchedCourse.primaryYear)]
+          : (() => {
+              const fallbackY = detectStudentYearNum({
+                batch_year: `${asg.course?.year || ''} ${asg.course?.course_code || ''} ${
+                  asg.course?.course_name || ''
+                }`,
+              });
+              return fallbackY ? [fallbackY] : [];
+            })();
 
-      if (counts[py] !== undefined) counts[py] += 1;
-      else counts['1'] += 1;
+      yearsToCount.forEach((y) => {
+        if (counts[y] !== undefined) counts[y] += 1;
+      });
     });
     return counts;
   }, [assignments, enrichedCourses]);
@@ -1014,15 +1142,21 @@ export default function TeacherManageAssignments() {
       );
 
       if (selectedYear !== 'all') {
-        const asgPrimaryYear = matchedCourse?.primaryYear
-          ? String(matchedCourse.primaryYear)
-          : detectStudentYearNum({
-              batch_year: `${assignment.course?.course_name || ''} ${
-                assignment.course?.course_code || ''
-              } ${assignment.title || ''}`,
-            }) || '1';
+        const courseYears =
+          Array.isArray(matchedCourse?.enrolledYears) && matchedCourse.enrolledYears.length > 0
+            ? matchedCourse.enrolledYears
+            : matchedCourse?.primaryYear
+            ? [String(matchedCourse.primaryYear)]
+            : (() => {
+                const fallbackY = detectStudentYearNum({
+                  batch_year: `${assignment.course?.year || ''} ${
+                    assignment.course?.course_code || ''
+                  } ${assignment.course?.course_name || ''}`,
+                });
+                return fallbackY ? [fallbackY] : [];
+              })();
 
-        if (String(asgPrimaryYear) !== String(selectedYear)) return false;
+        if (!courseYears.includes(String(selectedYear))) return false;
       }
 
       if (
@@ -1128,12 +1262,14 @@ export default function TeacherManageAssignments() {
   // ============================================================================
   // 📌 ផ្នែកទី៤៖ មុខងារបង្កើត កែប្រែ លុបកិច្ចការ (គាំទ្រភ្ជាប់ឯកសារ PDF/Word/ZIP)
   // ============================================================================
-  const handleInputChange = (e) => {
+ const handleInputChange = (e) => {
     const { name, value } = e.target;
+    if (formError) setFormError('');
     setFormData((prev) => ({ ...prev, [name]: value }));
   };
 
   const openAddModal = () => {
+    setFormError('');
     setEditingAssignment(null);
     const defaultCourseId =
       selectedCourse ||
@@ -1155,6 +1291,8 @@ export default function TeacherManageAssignments() {
   };
 
   const openEditModal = (assignment) => {
+    if (!assignment || isTempId(assignment.id)) return;
+    setFormError('');
     setEditingAssignment(assignment);
     setFormData({
       course_id: assignment.course_id ? String(assignment.course_id) : '',
@@ -1174,18 +1312,46 @@ export default function TeacherManageAssignments() {
 
   const handleSubmit = async (e) => {
     e.preventDefault();
-    if (!formData.due_date) return;
+    if (isSubmitting) return;
+    setFormError('');
 
-    const dueMs = toComparableTimeMs(formData.due_date);
-    if (isNaN(dueMs)) return;
-
-    setIsSubmitting(true);
-    const exactDueStr = toBackendDateTime(formData.due_date);
     const cleanTitle = formData.title.trim();
     const cleanDesc = formData.description.trim();
     const cleanScore = parseFloat(formData.total_score) || 20;
 
-    // ✅ ផ្ញើជា FormData ដើម្បីគាំទ្រការភ្ជាប់ឯកសារ PDF / Word / ZIP
+    if (!cleanTitle || !formData.course_id) {
+      setFormError(
+        t(
+          'សូមបំពេញចំណងជើងកិច្ចការ និងជ្រើសរើសមុខវិជ្ជា!',
+          'Please fill in title and select a course!'
+        )
+      );
+      return;
+    }
+
+    const dueMs = toComparableTimeMs(formData.due_date);
+    if (!formData.due_date || isNaN(dueMs)) {
+      setFormError(
+        t(
+          'សូមជ្រើសរើសថ្ងៃកំណត់ការដាក់កិច្ចការឱ្យបានត្រឹមត្រូវ!',
+          'Please select a valid due date!'
+        )
+      );
+      return;
+    }
+
+    const exactDueStr = toBackendDateTime(formData.due_date);
+    const targetCourse = enrichedCourses.find(
+      (c) => String(c.id) === String(formData.course_id)
+    );
+    const courseName = targetCourse?.course_name || '';
+
+    const formSnapshot = { ...formData };
+    const editingSnapshot = editingAssignment;
+    const fileSnapshot = assignmentFile;
+    const existingFileNameSnapshot = existingFileName;
+    const removeFileSnapshot = removeExistingFile;
+
     const fd = new FormData();
     fd.append('course_id', formData.course_id);
     fd.append('title', cleanTitle);
@@ -1193,50 +1359,87 @@ export default function TeacherManageAssignments() {
     fd.append('due_date', exactDueStr);
     fd.append('total_score', String(cleanScore));
 
-    if (assignmentFile) {
-      fd.append('file', assignmentFile);
+    if (fileSnapshot) {
+      fd.append('file', fileSnapshot);
     }
-    if (editingAssignment && removeExistingFile && !assignmentFile) {
+    if (editingSnapshot && removeFileSnapshot && !fileSnapshot) {
       fd.append('remove_file', '1');
     }
 
-    const targetCourse = enrichedCourses.find((c) => String(c.id) === String(formData.course_id));
-    const courseName = targetCourse?.course_name || '';
+    const optimisticFilePath = fileSnapshot
+      ? URL.createObjectURL(fileSnapshot)
+      : removeFileSnapshot
+      ? null
+      : editingSnapshot?.file_path || null;
+    const optimisticFileName = fileSnapshot
+      ? fileSnapshot.name
+      : removeFileSnapshot
+      ? null
+      : existingFileNameSnapshot || editingSnapshot?.original_filename || null;
 
-    try {
-      if (editingAssignment) {
+    // ✅ បិទផ្ទាំង Modal ភ្លាមៗក្នុង 0ms
+    setShowAddModal(false);
+    setEditingAssignment(null);
+    setAssignmentFile(null);
+    setExistingFileName('');
+    setRemoveExistingFile(false);
+
+    // ------------------------------------------------------------------
+    // ករណីទី ១៖ កែប្រែកិច្ចការ (0ms Instant Edit)
+    // ------------------------------------------------------------------
+    if (editingSnapshot) {
+      const assignmentId = editingSnapshot.id;
+      const optimisticUpdated = {
+        ...editingSnapshot,
+        course_id: formSnapshot.course_id,
+        title: cleanTitle,
+        description: cleanDesc,
+        due_date: exactDueStr,
+        total_score: cleanScore,
+        file_path: optimisticFilePath,
+        original_filename: optimisticFileName,
+        course: targetCourse || editingSnapshot.course,
+      };
+
+      setAssignments((prev) => {
+        const updated = prev.map((a) =>
+          String(a.id) === String(assignmentId) ? optimisticUpdated : a
+        );
+        ASSIGNMENTS_MEM_CACHE.assignments = updated;
+        ASSIGNMENTS_MEM_CACHE.lastSyncedAt = Date.now();
+        safeSaveAssignmentsCache(currentTeacherId, updated);
+        return updated;
+      });
+
+      pendingBgSyncRef.current += 1;
+      try {
         fd.append('_method', 'PUT');
-        const res = await api.post(`/teacher/assignments/${editingAssignment.id}`, fd, {
-          headers: { 'Content-Type': 'multipart/form-data' },
+        const res = await api.post(`/teacher/assignments/${assignmentId}`, fd, {
+          headers: { 'Content-Type': undefined },
         });
         const serverData = res.data?.data || res.data?.assignment || res.data;
 
-        setAssignments((prev) => {
-          const updated = prev.map((a) =>
-            a.id === editingAssignment.id
-              ? {
-                  ...a,
-                  ...(typeof serverData === 'object' ? serverData : {}),
-                  course_id: formData.course_id,
-                  title: cleanTitle,
-                  description: cleanDesc,
-                  due_date: exactDueStr,
-                  total_score: cleanScore,
-                  course: targetCourse || a.course,
-                }
-              : a
-          );
-          ASSIGNMENTS_MEM_CACHE.assignments = updated;
-          runWhenIdle(() => {
-            try {
-              const str = JSON.stringify(updated);
-              sessionStorage.setItem(getAssignmentsCacheKey(currentTeacherId), str);
-              localStorage.setItem(getAssignmentsCacheKey(currentTeacherId), str);
-              localStorage.setItem(CACHE_KEY_SHARED_ASSIGNMENTS, str);
-            } catch {}
+        if (serverData && typeof serverData === 'object') {
+          setAssignments((prev) => {
+            const synced = prev.map((a) =>
+              String(a.id) === String(assignmentId)
+                ? {
+                    ...optimisticUpdated,
+                    ...serverData,
+                    submissions_count:
+                      serverData.submissions_count ??
+                      editingSnapshot.submissions_count ??
+                      0,
+                    course: serverData.course || targetCourse || a.course,
+                  }
+                : a
+            );
+            ASSIGNMENTS_MEM_CACHE.assignments = synced;
+            ASSIGNMENTS_MEM_CACHE.lastSyncedAt = Date.now();
+            safeSaveAssignmentsCache(currentTeacherId, synced);
+            return synced;
           });
-          return updated;
-        });
+        }
 
         pushLocalNotification({
           titleKm: 'បានកែប្រែកិច្ចការសិស្ស',
@@ -1246,87 +1449,145 @@ export default function TeacherManageAssignments() {
           category: 'assignment',
           link: '/assignments',
         });
-      } else {
-        const res = await api.post('/teacher/assignments', fd, {
-          headers: { 'Content-Type': 'multipart/form-data' },
-        });
-        const serverData = res.data?.data || res.data?.assignment || res.data;
-        const createdAsg = {
-          id: Date.now(),
-          submissions_count: 0,
-          ...(typeof serverData === 'object' ? serverData : {}),
-          course_id: formData.course_id,
-          title: cleanTitle,
-          description: cleanDesc,
-          due_date: exactDueStr,
-          total_score: cleanScore,
-          course: targetCourse || null,
-        };
-
+      } catch (error) {
+        console.error('Update assignment error:', error);
         setAssignments((prev) => {
-          const updated = [createdAsg, ...prev];
-          ASSIGNMENTS_MEM_CACHE.assignments = updated;
-          runWhenIdle(() => {
-            try {
-              const str = JSON.stringify(updated);
-              sessionStorage.setItem(getAssignmentsCacheKey(currentTeacherId), str);
-              localStorage.setItem(getAssignmentsCacheKey(currentTeacherId), str);
-              localStorage.setItem(CACHE_KEY_SHARED_ASSIGNMENTS, str);
-            } catch {}
-          });
-          return updated;
+          const rolledBack = prev.map((a) =>
+            String(a.id) === String(assignmentId) ? editingSnapshot : a
+          );
+          ASSIGNMENTS_MEM_CACHE.assignments = rolledBack;
+          safeSaveAssignmentsCache(currentTeacherId, rolledBack);
+          return rolledBack;
         });
 
-        pushLocalNotification({
-          titleKm: 'បានបង្កើតកិច្ចការថ្មី',
-          titleEn: 'New Assignment Created',
-          descKm: `បានដាក់កិច្ចការថ្មី «${cleanTitle}» (${cleanScore} ពិន្ទុ) សម្រាប់មុខវិជ្ជា «${courseName || '—'}»។`,
-          descEn: `Created new assignment "${cleanTitle}" (${cleanScore} pts).`,
-          category: 'assignment',
-          link: '/assignments',
-        });
+        const errMsg =
+          error.response?.data?.message ||
+          t(
+            'មិនអាចកែប្រែកិច្ចការបានទេ សូមពិនិត្យទំហំឯកសារ ឬព្យាយាមម្ដងទៀត!',
+            'Could not update assignment, please check file size or try again!'
+          );
+        setEditingAssignment(editingSnapshot);
+        setFormData(formSnapshot);
+        setAssignmentFile(fileSnapshot);
+        setExistingFileName(existingFileNameSnapshot);
+        setRemoveExistingFile(removeFileSnapshot);
+        setFormError(String(errMsg));
+        setShowAddModal(true);
+      } finally {
+        pendingBgSyncRef.current = Math.max(0, pendingBgSyncRef.current - 1);
       }
-      setShowAddModal(false);
-      setAssignmentFile(null);
+      return;
+    }
+
+    // ------------------------------------------------------------------
+    // ករណីទី ២៖ បង្កើតកិច្ចការថ្មី (0ms Instant Create)
+    // ------------------------------------------------------------------
+    const tempId = `temp_asg_${Date.now()}`;
+    const optimisticNew = {
+      id: tempId,
+      submissions_count: 0,
+      course_id: formSnapshot.course_id,
+      title: cleanTitle,
+      description: cleanDesc,
+      due_date: exactDueStr,
+      total_score: cleanScore,
+      file_path: optimisticFilePath,
+      original_filename: optimisticFileName,
+      course: targetCourse || null,
+    };
+
+    setAssignments((prev) => {
+      const updated = [optimisticNew, ...prev];
+      ASSIGNMENTS_MEM_CACHE.assignments = updated;
+      ASSIGNMENTS_MEM_CACHE.lastSyncedAt = Date.now();
+      return updated;
+    });
+
+    pendingBgSyncRef.current += 1;
+    try {
+      const res = await api.post('/teacher/assignments', fd, {
+        headers: { 'Content-Type': undefined },
+      });
+      const serverData = res.data?.data || res.data?.assignment || res.data;
+      const createdAsg = {
+        ...optimisticNew,
+        ...(serverData && typeof serverData === 'object' ? serverData : {}),
+        submissions_count: serverData?.submissions_count ?? 0,
+        course: serverData?.course || targetCourse || null,
+      };
+
+      setAssignments((prev) => {
+        const synced = prev.map((a) => (a.id === tempId ? createdAsg : a));
+        ASSIGNMENTS_MEM_CACHE.assignments = synced;
+        ASSIGNMENTS_MEM_CACHE.lastSyncedAt = Date.now();
+        safeSaveAssignmentsCache(currentTeacherId, synced);
+        return synced;
+      });
+
+      pushLocalNotification({
+        titleKm: 'បានបង្កើតកិច្ចការថ្មី',
+        titleEn: 'New Assignment Created',
+        descKm: `បានដាក់កិច្ចការថ្មី «${cleanTitle}» (${cleanScore} ពិន្ទុ) សម្រាប់មុខវិជ្ជា «${courseName || '—'}»។`,
+        descEn: `Created new assignment "${cleanTitle}" (${cleanScore} pts).`,
+        category: 'assignment',
+        link: '/assignments',
+      });
+    } catch (error) {
+      console.error('Create assignment error:', error);
+      setAssignments((prev) => {
+        const rolledBack = prev.filter((a) => a.id !== tempId);
+        ASSIGNMENTS_MEM_CACHE.assignments = rolledBack;
+        return rolledBack;
+      });
+
+      const errMsg =
+        error.response?.data?.message ||
+        t(
+          'មិនអាចបង្កើតកិច្ចការបានទេ សូមពិនិត្យទំហំឯកសារ ឬព្យាយាមម្ដងទៀត!',
+          'Could not create assignment, please check file size or try again!'
+        );
+      setEditingAssignment(null);
+      setFormData(formSnapshot);
+      setAssignmentFile(fileSnapshot);
       setExistingFileName('');
       setRemoveExistingFile(false);
-      fetchAssignments();
-    } catch (error) {
-      console.error('Submit error:', error);
+      setFormError(String(errMsg));
+      setShowAddModal(true);
     } finally {
-      setIsSubmitting(false);
+      pendingBgSyncRef.current = Math.max(0, pendingBgSyncRef.current - 1);
     }
   };
 
   const handleDeleteClick = (assignment) => {
+    if (!assignment || isTempId(assignment.id)) return;
+    setDeleteError('');
     setSelectedAssignment(assignment);
     setShowDeleteModal(true);
   };
 
   const confirmDelete = async () => {
-    if (!selectedAssignment) return;
+    if (!selectedAssignment || isTempId(selectedAssignment.id)) return;
 
-    const deletedId = selectedAssignment.id;
-    const deletedTitle = selectedAssignment.title;
-    const previousAssignments = [...assignments];
+    const targetAssignment = selectedAssignment;
+    const deletedId = targetAssignment.id;
+    const deletedTitle = targetAssignment.title;
+    const originalIndex = assignments.findIndex(
+      (a) => String(a.id) === String(deletedId)
+    );
 
     setShowDeleteModal(false);
     setSelectedAssignment(null);
+    setDeleteError('');
 
     setAssignments((prev) => {
-      const updated = prev.filter((a) => a.id !== deletedId);
+      const updated = prev.filter((a) => String(a.id) !== String(deletedId));
       ASSIGNMENTS_MEM_CACHE.assignments = updated;
-      runWhenIdle(() => {
-        try {
-          const str = JSON.stringify(updated);
-          sessionStorage.setItem(getAssignmentsCacheKey(currentTeacherId), str);
-          localStorage.setItem(getAssignmentsCacheKey(currentTeacherId), str);
-          localStorage.setItem(CACHE_KEY_SHARED_ASSIGNMENTS, str);
-        } catch {}
-      });
+      ASSIGNMENTS_MEM_CACHE.lastSyncedAt = Date.now();
+      safeSaveAssignmentsCache(currentTeacherId, updated);
       return updated;
     });
 
+    pendingBgSyncRef.current += 1;
     try {
       await api.delete(`/teacher/assignments/${deletedId}`);
 
@@ -1340,8 +1601,28 @@ export default function TeacherManageAssignments() {
       });
     } catch (error) {
       console.error('Delete assignment error:', error);
-      setAssignments(previousAssignments);
-      ASSIGNMENTS_MEM_CACHE.assignments = previousAssignments;
+      setAssignments((prev) => {
+        if (prev.some((a) => String(a.id) === String(deletedId))) return prev;
+        const restored = [...prev];
+        const insertAt =
+          originalIndex >= 0 && originalIndex <= restored.length ? originalIndex : 0;
+        restored.splice(insertAt, 0, targetAssignment);
+        ASSIGNMENTS_MEM_CACHE.assignments = restored;
+        safeSaveAssignmentsCache(currentTeacherId, restored);
+        return restored;
+      });
+
+      const errMsg =
+        error.response?.data?.message ||
+        t(
+          'មិនអាចលុបកិច្ចការនេះបានទេ សូមពិនិត្យម្ដងទៀត!',
+          'Failed to delete this assignment!'
+        );
+      setSelectedAssignment(targetAssignment);
+      setDeleteError(String(errMsg));
+      setShowDeleteModal(true);
+    } finally {
+      pendingBgSyncRef.current = Math.max(0, pendingBgSyncRef.current - 1);
     }
   };
 
@@ -1358,6 +1639,7 @@ export default function TeacherManageAssignments() {
   };
 
   const openSubmissionsModal = async (assignment) => {
+    if (!assignment || isTempId(assignment.id)) return;
     setViewingAssignment(assignment);
     setShowSubmissionsModal(true);
     setSubmissionSearch('');
@@ -1441,83 +1723,110 @@ export default function TeacherManageAssignments() {
     }));
   };
 
-  const handleSaveGrade = async (submissionId) => {
+ const handleSaveGrade = async (submissionId) => {
     const currentGrade = gradingData[submissionId];
-    if (!currentGrade) return;
+    if (!currentGrade || currentGrade.isSaving) return;
 
-    const targetSub = submissions.find((s) => s.id === submissionId);
+    const targetSub = submissions.find((s) => String(s.id) === String(submissionId));
+    if (!targetSub) return;
     const studentName = getStudentDisplayName(targetSub?.student);
+    const activeAssignment = viewingAssignment;
+    const previousSubSnapshot = { ...targetSub };
 
-    setGradingData((prev) => ({
-      ...prev,
-      [submissionId]: { ...prev[submissionId], isSaving: true },
-    }));
+    const payload = {
+      score: currentGrade.score !== '' ? parseFloat(currentGrade.score) : null,
+      feedback: currentGrade.feedback || null,
+    };
 
-    try {
-      const payload = {
-        score: currentGrade.score !== '' ? parseFloat(currentGrade.score) : null,
-        feedback: currentGrade.feedback || null,
-      };
-
-      const response = await api.put(`/teacher/submissions/${submissionId}/grade`, payload);
-
-      setSubmissions((prev) => {
-        const updatedSubs = prev.map((sub) => {
-          if (sub.id === submissionId) {
-            return {
-              ...sub,
-              score: response.data?.submission?.score ?? payload.score,
-              feedback: response.data?.submission?.feedback ?? payload.feedback,
-            };
+    const persistSubsAndClearScores = (subsList) => {
+      if (!activeAssignment) return;
+      ASSIGNMENTS_MEM_CACHE.submissionsByAssignment[activeAssignment.id] = subsList;
+      runWhenIdle(() => {
+        try {
+          const slimSubsStr = JSON.stringify(stripHeavySubmissionsForCache(subsList));
+          sessionStorage.setItem(
+            getSubmissionsCacheKey(currentTeacherId, activeAssignment.id),
+            slimSubsStr
+          );
+          localStorage.setItem(
+            getSubmissionsCacheKey(currentTeacherId, activeAssignment.id),
+            slimSubsStr
+          );
+          if (activeAssignment.course_id) {
+            [
+              `cached_teacher_course_scores_v8_${currentTeacherId}_${activeAssignment.course_id}`,
+              `cached_teacher_course_scores_v9_${currentTeacherId}_${activeAssignment.course_id}`,
+            ].forEach((k) => {
+              try {
+                sessionStorage.removeItem(k);
+                localStorage.removeItem(k);
+              } catch {}
+            });
           }
-          return sub;
-        });
-
-        if (viewingAssignment) {
-          ASSIGNMENTS_MEM_CACHE.submissionsByAssignment[viewingAssignment.id] = updatedSubs;
-          runWhenIdle(() => {
-            try {
-              const slimSubsStr = JSON.stringify(stripHeavySubmissionsForCache(updatedSubs));
-              sessionStorage.setItem(
-                getSubmissionsCacheKey(currentTeacherId, viewingAssignment.id),
-                slimSubsStr
-              );
-              localStorage.setItem(
-                getSubmissionsCacheKey(currentTeacherId, viewingAssignment.id),
-                slimSubsStr
-              );
-              if (viewingAssignment.course_id) {
-                [
-                  `cached_teacher_course_scores_v8_${currentTeacherId}_${viewingAssignment.course_id}`,
-                  `cached_teacher_course_scores_v9_${currentTeacherId}_${viewingAssignment.course_id}`,
-                ].forEach((k) => {
-                  try {
-                    sessionStorage.removeItem(k);
-                    localStorage.removeItem(k);
-                  } catch {}
-                });
-              }
-            } catch {}
-          });
-        }
-        return updatedSubs;
+        } catch {}
       });
+    };
+
+    // ✅ អាប់ដេតពិន្ទុលើអេក្រង់ + Cache ភ្លាមៗក្នុង 0ms
+    const optimisticSubs = submissions.map((sub) =>
+      String(sub.id) === String(submissionId)
+        ? { ...sub, score: payload.score, feedback: payload.feedback }
+        : sub
+    );
+    setSubmissions(optimisticSubs);
+    persistSubsAndClearScores(optimisticSubs);
+
+    pendingBgSyncRef.current += 1;
+    try {
+      const response = await api.put(`/teacher/submissions/${submissionId}/grade`, payload);
+      const serverSub = response.data?.submission;
+
+      if (serverSub) {
+        setSubmissions((prev) => {
+          const syncedSubs = prev.map((sub) =>
+            String(sub.id) === String(submissionId)
+              ? {
+                  ...sub,
+                  score: serverSub.score ?? payload.score,
+                  feedback: serverSub.feedback ?? payload.feedback,
+                }
+              : sub
+          );
+          persistSubsAndClearScores(syncedSubs);
+          return syncedSubs;
+        });
+      }
 
       pushLocalNotification({
         titleKm: 'បានដាក់ពិន្ទុកិច្ចការសិស្ស',
         titleEn: 'Assignment Submission Graded',
-        descKm: `បានដាក់ពិន្ទុ ${formatCleanScore(payload.score ?? 0)} ពិន្ទុ ជូនសិស្ស «${studentName}» សម្រាប់កិច្ចការ «${viewingAssignment?.title || ''}»។`,
-        descEn: `Graded "${studentName}" (${formatCleanScore(payload.score ?? 0)} pts) for "${viewingAssignment?.title || ''}".`,
+        descKm: `បានដាក់ពិន្ទុ ${formatCleanScore(payload.score ?? 0)} ពិន្ទុ ជូនសិស្ស «${studentName}» សម្រាប់កិច្ចការ «${activeAssignment?.title || ''}»។`,
+        descEn: `Graded "${studentName}" (${formatCleanScore(payload.score ?? 0)} pts) for "${activeAssignment?.title || ''}".`,
         category: 'assignment',
         link: '/assignments',
       });
     } catch (error) {
       console.error('Save grade error:', error);
-    } finally {
+      setSubmissions((prev) => {
+        const rolledBack = prev.map((sub) =>
+          String(sub.id) === String(submissionId) ? previousSubSnapshot : sub
+        );
+        persistSubsAndClearScores(rolledBack);
+        return rolledBack;
+      });
       setGradingData((prev) => ({
         ...prev,
-        [submissionId]: { ...prev[submissionId], isSaving: false },
+        [submissionId]: {
+          score:
+            previousSubSnapshot.score !== null && previousSubSnapshot.score !== undefined
+              ? previousSubSnapshot.score
+              : '',
+          feedback: previousSubSnapshot.feedback || '',
+          isSaving: false,
+        },
       }));
+    } finally {
+      pendingBgSyncRef.current = Math.max(0, pendingBgSyncRef.current - 1);
     }
   };
 
@@ -2760,7 +3069,7 @@ export default function TeacherManageAssignments() {
               </h2>
               <button
                 type="button"
-                onClick={() => setShowAddModal(false)}
+                onClick={() => { setShowAddModal(false); setFormError(''); }}
                 className="asg-close-btn p-2 text-gray-400 hover:text-gray-600 hover:bg-gray-200 rounded-xl transition-all bg-white border border-gray-200 cursor-pointer"
               >
                 <XMarkIcon className="h-5 w-5" />
@@ -2773,6 +3082,12 @@ export default function TeacherManageAssignments() {
               className="flex flex-col flex-1 overflow-hidden"
             >
               <div className="p-6 sm:p-7 overflow-y-auto flex-1 space-y-5">
+                {formError && (
+                  <div className="asg-pill-rose p-3.5 bg-rose-50 border border-rose-200 rounded-xl flex items-start gap-2.5 text-rose-600">
+                    <ExclamationTriangleIcon className="h-5 w-5 shrink-0 mt-0.5" />
+                    <p className="text-xs font-bold leading-relaxed">{formError}</p>
+                  </div>
+                )}
                 <div>
                   <label className="asg-label block text-sm font-bold text-gray-700 mb-1.5">
                     {t('ចំណងជើងកិច្ចការ', 'Assignment Title')}{' '}
@@ -2950,7 +3265,7 @@ export default function TeacherManageAssignments() {
               <div className="asg-modal-bar p-6 sm:p-7 border-t border-gray-100 bg-gray-50/50 flex justify-end space-x-3 shrink-0">
                 <button
                   type="button"
-                  onClick={() => setShowAddModal(false)}
+                  onClick={() => { setShowAddModal(false); setFormError(''); }}
                   className="asg-close-btn px-6 py-3 text-sm font-bold text-gray-700 bg-white border border-gray-200 rounded-xl hover:bg-gray-100 transition-all cursor-pointer"
                 >
                   {t('បោះបង់', 'Cancel')}
@@ -2986,25 +3301,31 @@ export default function TeacherManageAssignments() {
               </div>
               <h3 className="text-xl font-extrabold">{t('បញ្ជាក់ការលុប', 'Confirm Deletion')}</h3>
             </div>
-            <p className="asg-text-secondary text-sm font-medium text-gray-600 mb-6 leading-relaxed">
+            <p className="asg-text-secondary text-sm font-medium text-gray-600 mb-4 leading-relaxed">
               {t('តើលោកគ្រូ/អ្នកគ្រូប្រាកដជាចង់លុបកិច្ចការ', 'Are you sure you want to delete assignment')}{' '}
               «<span className="asg-text-primary font-extrabold text-gray-900">{selectedAssignment?.title}</span>»{' '}
               {t('នេះមែនទេ?', 'this assignment?')}
-              <br />
-              <br />
-              <span className="asg-pill-rose text-rose-500 text-xs font-bold bg-rose-50 p-3 rounded-lg border border-rose-100 block">
+            </p>
+            {deleteError ? (
+              <div className="asg-pill-rose mb-6 p-3.5 bg-rose-50 border border-rose-200 rounded-xl flex items-start gap-2.5 text-rose-600 animate-fadeIn">
+                <ExclamationTriangleIcon className="h-5 w-5 shrink-0 mt-0.5" />
+                <p className="text-xs font-bold leading-relaxed">{deleteError}</p>
+              </div>
+            ) : (
+              <div className="asg-pill-rose mb-6 text-rose-500 text-xs font-bold bg-rose-50 p-3 rounded-lg border border-rose-100">
                 {t(
                   '* ការលុបកិច្ចការនេះនឹងធ្វើឱ្យបាត់បង់រាល់ព័ត៌មានពាក់ព័ន្ធ រួមទាំងការដាក់កិច្ចការរបស់សិស្សទាំងស្រុង។',
                   '* Deleting this assignment will permanently remove all related student submissions.'
                 )}
-              </span>
-            </p>
+              </div>
+            )}
             <div className="flex justify-end space-x-3">
               <button
                 type="button"
                 onClick={() => {
                   setShowDeleteModal(false);
                   setSelectedAssignment(null);
+                  setDeleteError('');
                 }}
                 className="asg-close-btn px-5 py-2.5 text-sm font-bold text-gray-700 bg-white border border-gray-200 rounded-xl hover:bg-gray-50 transition-all cursor-pointer"
               >

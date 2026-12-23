@@ -38,6 +38,60 @@ class TeacherController extends Controller
      */
     private ?Teacher $cachedTeacher = null;
     private bool $teacherResolved = false;
+    private static array $columnCache = [];
+    private static bool $assignmentSchemaChecked = false;
+
+    /**
+     * ✅ ឆែកជួរឈរ Database តាម Cache ២៤ ម៉ោង (មិនរត់ Query ឆែក Schema គ្រប់ Request ទេ)
+     */
+    private function hasColumnCached(string $table, string $column): bool
+    {
+        $key = "{$table}.{$column}";
+        if (array_key_exists($key, self::$columnCache)) {
+            return self::$columnCache[$key];
+        }
+
+        self::$columnCache[$key] = Cache::remember("lms_col_exists_v1_{$table}_{$column}", 86400, function () use ($table, $column) {
+            try {
+                return Schema::hasColumn($table, $column);
+            } catch (\Throwable $e) {
+                return false;
+            }
+        });
+
+        return self::$columnCache[$key];
+    }
+
+    /**
+     * ✅ ពិនិត្យ និងបង្កើតជួរឈរឯកសារភ្ជាប់កិច្ចការតែ ១ ដងគត់
+     */
+    private function ensureAssignmentFileSchemaOnce(): void
+    {
+        if (self::$assignmentSchemaChecked) {
+            return;
+        }
+
+        Cache::rememberForever('lms_assignments_file_schema_ready_v1', function () {
+            try {
+                if (!Schema::hasColumn('assignments', 'file_path')) {
+                    DB::statement('ALTER TABLE assignments ADD COLUMN file_path VARCHAR(500) NULL');
+                    Cache::forget('lms_col_exists_v1_assignments_file_path');
+                }
+                if (!Schema::hasColumn('assignments', 'original_filename')) {
+                    DB::statement('ALTER TABLE assignments ADD COLUMN original_filename VARCHAR(255) NULL');
+                    Cache::forget('lms_col_exists_v1_assignments_original_filename');
+                }
+                if (!Schema::hasColumn('assignments', 'file_data')) {
+                    DB::statement('ALTER TABLE assignments ADD COLUMN file_data LONGTEXT NULL');
+                    Cache::forget('lms_col_exists_v1_assignments_file_data');
+                }
+            } catch (\Throwable $e) {
+            }
+            return true;
+        });
+
+        self::$assignmentSchemaChecked = true;
+    }
 
     private function resolveCurrentTeacher(): ?Teacher
     {
@@ -604,7 +658,7 @@ class TeacherController extends Controller
     }
 
     // --- Student Management ---
-    public function getCourseStudents($courseId)
+   public function getCourseStudents($courseId)
     {
         try {
             $course = $this->findAuthorizedCourse($courseId);
@@ -612,20 +666,23 @@ class TeacherController extends Controller
             $students = $course->students()
                 ->where(function ($q) {
                     $q->whereNull('enrollments.status')
-                      ->orWhere('enrollments.status', 'active')
-                      ->orWhere('enrollments.status', '');
+                      ->orWhere('enrollments.status', '')
+                      ->orWhereNotIn(DB::raw('LOWER(TRIM(enrollments.status))'), [
+                          'inactive', 'dropped', 'cancelled', 'canceled', 'withdrawn', 'rejected',
+                      ]);
                 })
                 ->get();
 
             if ($students->isNotEmpty()) {
                 $userIds = $students->pluck('id')->filter()->unique()->all();
-                $profilesMap = Student::whereIn('user_id', $userIds)
+                $profiles = Student::whereIn('user_id', $userIds)
                     ->orWhereIn('id', $userIds)
-                    ->get()
-                    ->keyBy('user_id');
+                    ->get();
+                $byUserId = $profiles->whereNotNull('user_id')->keyBy('user_id');
+                $byId = $profiles->keyBy('id');
 
-                $students->each(function ($stu) use ($profilesMap) {
-                    $prof = $profilesMap->get($stu->id);
+                $students->each(function ($stu) use ($byUserId, $byId) {
+                    $prof = $byUserId->get($stu->id) ?? $byId->get($stu->id);
                     if ($prof) {
                         $stu->student_code = $stu->student_code ?: $prof->student_code;
                         $stu->batch_year = $stu->batch_year ?: $prof->batch_year;
@@ -769,8 +826,13 @@ class TeacherController extends Controller
         $studentsById = $matchedStudents->keyBy('id');
         $studentsByUserId = $matchedStudents->whereNotNull('user_id')->keyBy('user_id');
 
-        $saveAttendanceBatch = function () use ($validated, $studentsById, $studentsByUserId) {
+       $saveAttendanceBatch = function () use ($validated, $studentsById, $studentsByUserId) {
             DB::transaction(function () use ($validated, $studentsById, $studentsByUserId) {
+                $existingByStudentId = Attendance::where('course_id', $validated['course_id'])
+                    ->where('attendance_date', $validated['attendance_date'])
+                    ->get()
+                    ->keyBy('student_id');
+
                 foreach ($validated['attendance'] as $item) {
                     $rawId = (int) $item['student_id'];
                     $stuRecord = $studentsByUserId->get($rawId) ?? $studentsById->get($rawId);
@@ -779,8 +841,8 @@ class TeacherController extends Controller
                         : $rawId;
 
                     $possibleIds = array_values(array_unique(array_filter([
-                        $rawId,
                         $resolvedUserId,
+                        $rawId,
                         $stuRecord ? (int) $stuRecord->id : null,
                     ])));
 
@@ -789,10 +851,13 @@ class TeacherController extends Controller
                         ? substr(trim((string) $item['late_time']), 0, 5)
                         : null;
 
-                    $existing = Attendance::where('course_id', $validated['course_id'])
-                        ->where('attendance_date', $validated['attendance_date'])
-                        ->whereIn('student_id', $possibleIds)
-                        ->first();
+                    $existing = null;
+                    foreach ($possibleIds as $pid) {
+                        if ($existingByStudentId->has($pid)) {
+                            $existing = $existingByStudentId->get($pid);
+                            break;
+                        }
+                    }
 
                     if ($existing) {
                         $existing->update([
@@ -800,14 +865,16 @@ class TeacherController extends Controller
                             'status' => $normalizedStatus,
                             'late_time' => $lateTime,
                         ]);
+                        $existingByStudentId->put($resolvedUserId, $existing);
                     } else {
-                        Attendance::create([
+                        $created = Attendance::create([
                             'student_id' => $resolvedUserId,
                             'course_id' => $validated['course_id'],
                             'attendance_date' => $validated['attendance_date'],
                             'status' => $normalizedStatus,
                             'late_time' => $lateTime,
                         ]);
+                        $existingByStudentId->put($resolvedUserId, $created);
                     }
                 }
             });
@@ -1038,8 +1105,7 @@ class TeacherController extends Controller
                 $this->findAuthorizedCourse($cid);
             }
 
-            $hasExamScoreColumn = Schema::hasColumn('grades', 'exam_score');
-
+           $hasExamScoreColumn = $this->hasColumnCached('grades', 'exam_score');
             DB::transaction(function () use ($validated, $hasExamScoreColumn) {
                 foreach ($validated['scores'] as $scoreData) {
                     $updatePayload = [
@@ -1102,7 +1168,7 @@ class TeacherController extends Controller
                 'grade_letter' => $validated['grade_letter'] ?? null,
             ];
 
-            if (Schema::hasColumn('grades', 'exam_score') && array_key_exists('exam_score', $validated)) {
+           if ($this->hasColumnCached('grades', 'exam_score') && array_key_exists('exam_score', $validated)) {
                 $updatePayload['exam_score'] = $validated['exam_score'];
             }
 
@@ -1455,7 +1521,7 @@ class TeacherController extends Controller
     }
 
     // --- Assignment Management ---
-    public function getTeacherAssignments(Request $request)
+   public function getTeacherAssignments(Request $request)
     {
         try {
             $userId = auth()->id();
@@ -1465,10 +1531,10 @@ class TeacherController extends Controller
                 'id', 'course_id', 'title', 'description', 'due_date',
                 'total_score', 'created_by', 'created_at', 'updated_at',
             ];
-            if (Schema::hasColumn('assignments', 'file_path')) {
+            if ($this->hasColumnCached('assignments', 'file_path')) {
                 $asgCols[] = 'file_path';
             }
-            if (Schema::hasColumn('assignments', 'original_filename')) {
+            if ($this->hasColumnCached('assignments', 'original_filename')) {
                 $asgCols[] = 'original_filename';
             }
 
@@ -1535,39 +1601,28 @@ class TeacherController extends Controller
         ]);
 
         $this->findAuthorizedCourse($validated['course_id']);
-
-        try {
-            if (!Schema::hasColumn('assignments', 'file_path')) {
-                DB::statement('ALTER TABLE assignments ADD COLUMN file_path VARCHAR(500) NULL');
-            }
-            if (!Schema::hasColumn('assignments', 'original_filename')) {
-                DB::statement('ALTER TABLE assignments ADD COLUMN original_filename VARCHAR(255) NULL');
-            }
-            if (!Schema::hasColumn('assignments', 'file_data')) {
-                DB::statement('ALTER TABLE assignments ADD COLUMN file_data LONGTEXT NULL');
-            }
-        } catch (\Throwable $e) {
-        }
+        $this->ensureAssignmentFileSchemaOnce();
 
         $filePath = null;
         $originalName = null;
-        $fileDataBase64 = null;
+        $rawBytes = null;
+        $mime = 'application/octet-stream';
 
         if ($request->hasFile('file')) {
             $file = $request->file('file');
-            $filePath = $file->store('assignments', 'public');
             $originalName = $file->getClientOriginalName();
             $mime = $file->getMimeType() ?: 'application/octet-stream';
             $realPath = $file->getRealPath() ?: $file->getPathname();
-            if ($realPath && file_exists($realPath)) {
-                $fileDataBase64 = 'data:' . $mime . ';base64,' . base64_encode(file_get_contents($realPath));
-            }
+            $rawBytes = ($realPath && file_exists($realPath)) ? file_get_contents($realPath) : null;
+            $filePath = $file->store('assignments', 'public');
         }
 
-        // ✅ ដោះស្រាយបញ្ហា Timezone៖ រក្សាទុកម៉ោងពិតប្រាកដដែល Frontend ផ្ញើមក (មិនបំប្លែង)
         $dueDate = $validated['due_date'];
+        $hasFilePathCol = $this->hasColumnCached('assignments', 'file_path');
+        $hasOrigNameCol = $this->hasColumnCached('assignments', 'original_filename');
+        $hasFileDataCol = $this->hasColumnCached('assignments', 'file_data');
 
-        $assignment = DB::transaction(function () use ($validated, $dueDate, $filePath, $originalName, $fileDataBase64) {
+        $assignment = DB::transaction(function () use ($validated, $dueDate, $filePath, $originalName, $hasFilePathCol, $hasOrigNameCol) {
             $asg = Assignment::create([
                 'course_id' => $validated['course_id'],
                 'title' => trim($validated['title']),
@@ -1578,14 +1633,11 @@ class TeacherController extends Controller
             ]);
 
             $extra = [];
-            if ($filePath && Schema::hasColumn('assignments', 'file_path')) {
+            if ($filePath && $hasFilePathCol) {
                 $extra['file_path'] = $filePath;
             }
-            if ($originalName && Schema::hasColumn('assignments', 'original_filename')) {
+            if ($originalName && $hasOrigNameCol) {
                 $extra['original_filename'] = $originalName;
-            }
-            if ($fileDataBase64 && Schema::hasColumn('assignments', 'file_data')) {
-                $extra['file_data'] = $fileDataBase64;
             }
             if (!empty($extra)) {
                 DB::table('assignments')->where('id', $asg->id)->update($extra);
@@ -1595,6 +1647,20 @@ class TeacherController extends Controller
 
             return $asg;
         });
+
+        // ✅ រក្សាទុក Base64 ចូល Database នៅផ្ទៃខាងក្រោយក្រោយផ្ញើ Response រួច (មិនឱ្យយឺត API)
+        if ($rawBytes !== null && $hasFileDataCol) {
+            $asgId = $assignment->id;
+            app()->terminating(function () use ($asgId, $rawBytes, $mime) {
+                try {
+                    DB::table('assignments')->where('id', $asgId)->update([
+                        'file_data' => 'data:' . $mime . ';base64,' . base64_encode($rawBytes),
+                    ]);
+                } catch (\Throwable $bgErr) {
+                    Log::warning('Background assignment base64 save warning: ' . $bgErr->getMessage());
+                }
+            });
+        }
 
         $assignment->makeHidden(['file_data']);
         Cache::forget('admin_overview_report');
@@ -1626,21 +1692,8 @@ class TeacherController extends Controller
             ]);
 
             $this->findAuthorizedCourse($validated['course_id']);
+            $this->ensureAssignmentFileSchemaOnce();
 
-            try {
-                if (!Schema::hasColumn('assignments', 'file_path')) {
-                    DB::statement('ALTER TABLE assignments ADD COLUMN file_path VARCHAR(500) NULL');
-                }
-                if (!Schema::hasColumn('assignments', 'original_filename')) {
-                    DB::statement('ALTER TABLE assignments ADD COLUMN original_filename VARCHAR(255) NULL');
-                }
-                if (!Schema::hasColumn('assignments', 'file_data')) {
-                    DB::statement('ALTER TABLE assignments ADD COLUMN file_data LONGTEXT NULL');
-                }
-            } catch (\Throwable $e) {
-            }
-
-            // ✅ ដោះស្រាយបញ្ហា Timezone៖ រក្សាទុកម៉ោងពិតប្រាកដដែល Frontend ផ្ញើមក (មិនបំប្លែង)
             $dueDate = $validated['due_date'];
 
             $assignment->update([
@@ -1651,36 +1704,52 @@ class TeacherController extends Controller
                 'total_score' => $validated['total_score'],
             ]);
 
+            $hasFilePathCol = $this->hasColumnCached('assignments', 'file_path');
+            $hasOrigNameCol = $this->hasColumnCached('assignments', 'original_filename');
+            $hasFileDataCol = $this->hasColumnCached('assignments', 'file_data');
+
             if ($request->hasFile('file')) {
                 if (!empty($assignment->file_path) && !str_starts_with($assignment->file_path, 'http') && !str_starts_with($assignment->file_path, 'data:')) {
-                    Storage::disk('public')->delete($assignment->file_path);
+                    $cleanOldPath = preg_replace('/^\/?storage\//', '', ltrim($assignment->file_path, '/'));
+                    Storage::disk('public')->delete($cleanOldPath);
                 }
                 $file = $request->file('file');
-                $filePath = $file->store('assignments', 'public');
                 $originalName = $file->getClientOriginalName();
                 $mime = $file->getMimeType() ?: 'application/octet-stream';
                 $realPath = $file->getRealPath() ?: $file->getPathname();
-                $fileDataBase64 = ($realPath && file_exists($realPath))
-                    ? 'data:' . $mime . ';base64,' . base64_encode(file_get_contents($realPath))
-                    : null;
+                $rawBytes = ($realPath && file_exists($realPath)) ? file_get_contents($realPath) : null;
+                $filePath = $file->store('assignments', 'public');
 
                 $extra = [];
-                if (Schema::hasColumn('assignments', 'file_path')) $extra['file_path'] = $filePath;
-                if (Schema::hasColumn('assignments', 'original_filename')) $extra['original_filename'] = $originalName;
-                if ($fileDataBase64 && Schema::hasColumn('assignments', 'file_data')) $extra['file_data'] = $fileDataBase64;
+                if ($hasFilePathCol) $extra['file_path'] = $filePath;
+                if ($hasOrigNameCol) $extra['original_filename'] = $originalName;
                 if (!empty($extra)) {
                     DB::table('assignments')->where('id', $assignment->id)->update($extra);
                     $assignment->file_path = $filePath;
                     $assignment->original_filename = $originalName;
                 }
+
+                if ($rawBytes !== null && $hasFileDataCol) {
+                    $asgId = $assignment->id;
+                    app()->terminating(function () use ($asgId, $rawBytes, $mime) {
+                        try {
+                            DB::table('assignments')->where('id', $asgId)->update([
+                                'file_data' => 'data:' . $mime . ';base64,' . base64_encode($rawBytes),
+                            ]);
+                        } catch (\Throwable $bgErr) {
+                            Log::warning('Background assignment update base64 warning: ' . $bgErr->getMessage());
+                        }
+                    });
+                }
             } elseif ($request->boolean('remove_file')) {
                 if (!empty($assignment->file_path) && !str_starts_with($assignment->file_path, 'http') && !str_starts_with($assignment->file_path, 'data:')) {
-                    Storage::disk('public')->delete($assignment->file_path);
+                    $cleanOldPath = preg_replace('/^\/?storage\//', '', ltrim($assignment->file_path, '/'));
+                    Storage::disk('public')->delete($cleanOldPath);
                 }
                 $clearCols = [];
-                if (Schema::hasColumn('assignments', 'file_path')) $clearCols['file_path'] = null;
-                if (Schema::hasColumn('assignments', 'original_filename')) $clearCols['original_filename'] = null;
-                if (Schema::hasColumn('assignments', 'file_data')) $clearCols['file_data'] = null;
+                if ($hasFilePathCol) $clearCols['file_path'] = null;
+                if ($hasOrigNameCol) $clearCols['original_filename'] = null;
+                if ($hasFileDataCol) $clearCols['file_data'] = null;
                 if (!empty($clearCols)) {
                     DB::table('assignments')->where('id', $assignment->id)->update($clearCols);
                     $assignment->file_path = null;
@@ -1689,6 +1758,7 @@ class TeacherController extends Controller
             }
 
             $assignment->makeHidden(['file_data']);
+            Cache::forget('admin_overview_report');
             $this->clearTeacherDashboardCache();
 
             return response()->json([
@@ -1777,7 +1847,7 @@ class TeacherController extends Controller
             $subCols = [
                 'id', 'assignment_id', 'student_id', 'file_path', 'submitted_at', 'score', 'feedback', 'created_at', 'updated_at',
             ];
-            if (Schema::hasColumn('assignment_submissions', 'original_filename')) {
+           if ($this->hasColumnCached('assignment_submissions', 'original_filename')) {
                 $subCols[] = 'original_filename';
             }
 
@@ -2414,7 +2484,7 @@ class TeacherController extends Controller
             }
 
             $attemptColumns = ['id', 'quiz_id', 'student_id', 'score', 'started_at', 'submitted_at', 'created_at', 'updated_at'];
-            if (Schema::hasColumn('quiz_attempts', 'answers')) {
+           if ($this->hasColumnCached('quiz_attempts', 'answers')) {
                 $attemptColumns[] = 'answers';
             }
 
