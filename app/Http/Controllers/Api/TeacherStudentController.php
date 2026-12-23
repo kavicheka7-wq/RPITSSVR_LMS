@@ -53,7 +53,7 @@ class TeacherStudentController extends Controller
 
         if (!$teacher && !empty($user->email)) {
             $teacher = Teacher::select('id', 'user_id', 'department_id', 'first_name', 'last_name', 'email')
-                ->where('email', $user->email)
+                ->whereRaw('LOWER(TRIM(email)) = ?', [strtolower(trim($user->email))])
                 ->first();
         }
 
@@ -67,14 +67,15 @@ class TeacherStudentController extends Controller
      * ទាញយកបញ្ជី ID របស់គ្រូបង្រៀន (ទាំង teachers.id និង users.id)
      */
     private function getTeacherIds(): array
-    {
-        $teacher = $this->resolveTeacherRecord();
+{
+    $teacher = $this->resolveTeacherRecord();
 
-        return array_values(array_unique(array_filter([
-            $teacher ? (int) $teacher->id : null,
-            Auth::id() ? (int) Auth::id() : null,
-        ])));
-    }
+    return array_values(array_unique(array_filter([
+        $teacher ? (int) $teacher->id : null,
+        ($teacher && $teacher->user_id) ? (int) $teacher->user_id : null,
+        Auth::id() ? (int) Auth::id() : null,
+    ])));
+}
 
     /**
      * ✅ បង្រួមរូបថតសិស្សដែលធំៗ (Base64 រាប់មេកាបៃ) មកទំហំច្បាស់ល្អ (200x200px HD) និងទុកក្នុង Cache ការពារកុំឱ្យគាំង RAM លើ Railway
@@ -186,84 +187,109 @@ class TeacherStudentController extends Controller
     /**
      * បង្កើតតារាងផ្គូផ្គងរវាង course_id និងបញ្ជី students.id ដែលបានចុះឈ្មោះក្នុងមុខវិជ្ជានីមួយៗយ៉ាងលឿនបំផុត
      */
-    private function buildCourseToStudentIdsMap(array $courseIds): array
-    {
-        if (empty($courseIds)) {
-            return [];
-        }
+  private function buildCourseToStudentIdsMap(array $courseIds): array
+{
+    if (empty($courseIds)) {
+        return [];
+    }
 
-        $courseMap = [];
-        foreach ($courseIds as $cid) {
-            $courseMap[(int) $cid] = [];
-        }
+    $courseMap = [];
+    foreach ($courseIds as $cid) {
+        $courseMap[(int) $cid] = [];
+    }
 
+    $enrollments = Enrollment::whereIn('course_id', $courseIds)
+        ->where(function ($q) {
+            $q->whereNull('status')
+              ->orWhere('status', '')
+              ->orWhereNotIn(DB::raw('LOWER(TRIM(status))'), [
+                  'inactive', 'dropped', 'cancelled', 'canceled', 'withdrawn', 'rejected',
+              ]);
+        })
+        ->get(['course_id', 'student_id']);
+
+    if ($enrollments->isEmpty()) {
         $enrollments = Enrollment::whereIn('course_id', $courseIds)
-            ->where(function ($q) {
-                $q->whereNull('status')
-                  ->orWhere('status', 'active')
-                  ->orWhere('status', '');
-            })
             ->get(['course_id', 'student_id']);
+    }
 
-        if ($enrollments->isEmpty()) {
-            $enrollments = Enrollment::whereIn('course_id', $courseIds)
-                ->get(['course_id', 'student_id']);
-        }
+    if ($enrollments->isEmpty()) {
+        return $courseMap;
+    }
 
-        if ($enrollments->isEmpty()) {
-            return $courseMap;
-        }
+    $rawEnrolledIds = $enrollments->pluck('student_id')
+        ->filter()
+        ->map(fn ($id) => (int) $id)
+        ->unique()
+        ->values()
+        ->all();
 
-        $rawEnrolledIds = $enrollments->pluck('student_id')
+    $matchedStudents = Student::select('id', 'user_id', 'email', 'department_id')
+        ->whereIn('id', $rawEnrolledIds)
+        ->orWhereIn('user_id', $rawEnrolledIds)
+        ->get();
+
+    $studentsById = $matchedStudents->keyBy('id');
+    $studentsByUserId = $matchedStudents->whereNotNull('user_id')->keyBy('user_id');
+
+    // ✅ Fallback៖ បើ enrollments.student_id ជា users.id តែជួរឈរ students.user_id នៅទទេ (NULL) -> ផ្គូផ្គងតាម email
+    $unmatchedIds = array_values(array_filter(
+        $rawEnrolledIds,
+        fn ($id) => !isset($studentsByUserId[$id]) && !isset($studentsById[$id])
+    ));
+
+    $studentsByFallbackUserId = [];
+    if (!empty($unmatchedIds)) {
+        $usersById = User::select('id', 'email')
+            ->whereIn('id', $unmatchedIds)
+            ->get();
+        $emails = $usersById->pluck('email')
             ->filter()
-            ->map(fn ($id) => (int) $id)
+            ->map(fn ($e) => strtolower(trim((string) $e)))
             ->unique()
             ->values()
             ->all();
 
-        // ✅ ទាញតែសិស្សណាដែលពាក់ព័ន្ធនឹងការចុះឈ្មោះក្នុងមុខវិជ្ជាទាំងនេះប៉ុណ្ណោះ
-        $matchedStudents = Student::select('id', 'user_id', 'department_id')
-            ->whereIn('id', $rawEnrolledIds)
-            ->orWhereIn('user_id', $rawEnrolledIds)
-            ->get();
+        if (!empty($emails)) {
+            $emailStudents = Student::select('id', 'user_id', 'email')
+                ->whereIn(DB::raw('LOWER(TRIM(email))'), $emails)
+                ->get()
+                ->keyBy(fn ($s) => strtolower(trim((string) $s->email)));
 
-        $studentsById = $matchedStudents->keyBy('id');
-        $studentsByUserId = $matchedStudents->whereNotNull('user_id')->keyBy('user_id');
-
-        $onlyMatchesStudentPK = false;
-        foreach ($enrollments as $enr) {
-            $v = (int) $enr->student_id;
-            if (isset($studentsById[$v]) && !isset($studentsByUserId[$v])) {
-                $onlyMatchesStudentPK = true;
-                break;
+            foreach ($usersById as $u) {
+                $em = strtolower(trim((string) $u->email));
+                if ($em !== '' && isset($emailStudents[$em])) {
+                    $studentsByFallbackUserId[(int) $u->id] = (int) $emailStudents[$em]->id;
+                }
             }
         }
-
-        foreach ($enrollments as $enr) {
-            $cid = (int) $enr->course_id;
-            $val = (int) $enr->student_id;
-
-            $resolvedStudentId = null;
-
-            if (!$onlyMatchesStudentPK && isset($studentsByUserId[$val])) {
-                $resolvedStudentId = (int) $studentsByUserId[$val]->id;
-            } elseif (isset($studentsById[$val])) {
-                $resolvedStudentId = (int) $studentsById[$val]->id;
-            } elseif (isset($studentsByUserId[$val])) {
-                $resolvedStudentId = (int) $studentsByUserId[$val]->id;
-            }
-
-            if ($resolvedStudentId !== null) {
-                $courseMap[$cid][] = $resolvedStudentId;
-            }
-        }
-
-        foreach ($courseMap as $cid => $list) {
-            $courseMap[$cid] = array_values(array_unique($list));
-        }
-
-        return $courseMap;
     }
+
+    foreach ($enrollments as $enr) {
+        $cid = (int) $enr->course_id;
+        $val = (int) $enr->student_id;
+
+        $resolvedStudentId = null;
+
+        if (isset($studentsByUserId[$val])) {
+            $resolvedStudentId = (int) $studentsByUserId[$val]->id;
+        } elseif (isset($studentsByFallbackUserId[$val])) {
+            $resolvedStudentId = $studentsByFallbackUserId[$val];
+        } elseif (isset($studentsById[$val])) {
+            $resolvedStudentId = (int) $studentsById[$val]->id;
+        }
+
+        if ($resolvedStudentId !== null) {
+            $courseMap[$cid][] = $resolvedStudentId;
+        }
+    }
+
+    foreach ($courseMap as $cid => $list) {
+        $courseMap[$cid] = array_values(array_unique($list));
+    }
+
+    return $courseMap;
+}
 
     /**
      * Get all students in the teacher's department(s) + enrolled students
@@ -293,15 +319,24 @@ class TeacherStudentController extends Controller
                 $filterCourseId . '|' . $filterShift . '|' . $search . '|' . ($perPage ?? '') . '|' . ($page ?? '')
             );
 
-            $responsePayload = Cache::remember($cacheKey, 20, function () use ($filterCourseId, $filterShift, $search, $perPage, $page) {
+            $responsePayload = Cache::remember($cacheKey, 5, function () use ($filterCourseId, $filterShift, $search, $perPage, $page) {
                 $teacher = $this->resolveTeacherRecord();
                 $teacherIds = $this->getTeacherIds();
 
-                // ទាញមុខវិជ្ជារបស់គ្រូតែ ១ ដងគត់
-                $teacherCourses = Course::whereIn('teacher_id', $teacherIds)
-                    ->get(['id', 'course_code', 'course_name', 'department_id']);
+                $lessonCourseIds = DB::table('lessons')
+                    ->where('created_by', Auth::id())
+                    ->pluck('course_id')
+                    ->filter()
+                    ->map(fn ($id) => (int) $id)
+                    ->unique()
+                    ->all();
 
-                $teacherCourseIds = $teacherCourses->pluck('id')
+                $teacherCourses = Course::whereIn('teacher_id', $teacherIds)
+                    ->when(!empty($lessonCourseIds), function ($q) use ($lessonCourseIds) {
+                        $q->orWhereIn('id', $lessonCourseIds);
+                    })
+                    ->get(['id', 'course_code', 'course_name', 'department_id']);
+                    $teacherCourseIds = $teacherCourses->pluck('id')
                     ->map(fn ($id) => (int) $id)
                     ->toArray();
 

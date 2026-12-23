@@ -49,7 +49,7 @@ class TeacherCourseController extends Controller
 
         if (!$teacher && !empty($user->email)) {
             $teacher = Teacher::select('id', 'user_id', 'department_id', 'first_name', 'last_name', 'email')
-                ->where('email', $user->email)
+               ->whereRaw('LOWER(TRIM(email)) = ?', [strtolower(trim($user->email))])
                 ->first();
         }
 
@@ -69,6 +69,7 @@ class TeacherCourseController extends Controller
 
         return array_values(array_unique(array_filter([
             $teacher ? (int) $teacher->id : null,
+            ($teacher && $teacher->user_id) ? (int) $teacher->user_id : null,
             $user ? (int) $user->id : null,
         ])));
     }
@@ -76,34 +77,107 @@ class TeacherCourseController extends Controller
     /**
      * រៀបចំទម្រង់ទិន្នន័យមុខវិជ្ជាឱ្យមានស្ថិតិគ្រប់គ្រាន់សម្រាប់ Frontend
      */
-    private function formatCourseItem(Course $course): array
-    {
-        $studentsCount = (int) ($course->students_count ?? $course->enrollments_count ?? 0);
+   private function extractYearNumFromBatch(?string $raw): ?string
+{
+    if (!$raw) return null;
+    $str = preg_replace('/[\x{200B}-\x{200D}\x{FEFF}]/u', '', mb_strtolower(trim($raw), 'UTF-8'));
+    $str = str_replace(['០', '១', '២', '៣', '៤', '៥', '៦', '៧', '៨', '៩'], ['0', '1', '2', '3', '4', '5', '6', '7', '8', '9'], $str);
 
-        return [
-            'id' => $course->id,
-            'course_code' => $course->course_code,
-            'course_name' => $course->course_name,
-            'credit' => (int) ($course->credit ?? 3),
-            'description' => $course->description,
-            'year' => $course->year ?? null,
-            'semester' => $course->semester ?? null,
-            'department_id' => $course->department_id,
-            'department' => $course->department ? [
-                'id' => $course->department->id,
-                'name' => $course->department->department_name,
-                'department_name' => $course->department->department_name,
-            ] : null,
-            'teacher_id' => $course->teacher_id,
-            'students_count' => $studentsCount,
-            'enrollments_count' => $studentsCount,
-            'lessons_count' => (int) ($course->lessons_count ?? 0),
-            'assignments_count' => (int) ($course->assignments_count ?? 0),
-            'quizzes_count' => (int) ($course->quizzes_count ?? 0),
-            'created_at' => $course->created_at,
-            'updated_at' => $course->updated_at,
+    if (preg_match('/ឆ្នាំ\s*(?:ទី)?\s*([1-4])/u', $str, $m)) return $m[1];
+    if (preg_match('/(?:year|yr)[\s\-_]*([1-4])/i', $str, $m)) return $m[1];
+    if (preg_match('/(?:^|[\s\-_(])y([1-4])(?:$|[\s\-_)])/i', $str, $m)) return $m[1];
+    if (preg_match('/\b([1-4])(?:st|nd|rd|th)\b/i', $str, $m)) return $m[1];
+    if (preg_match('/^([1-4])$/', $str, $m)) return $m[1];
+
+    return null;
+}
+
+private function buildCourseYearsMap(array $courseIds): array
+{
+    if (empty($courseIds)) return [];
+
+    $enrollments = DB::table('enrollments')
+        ->whereIn('course_id', $courseIds)
+        ->where(function ($q) {
+            $q->whereNull('status')
+              ->orWhere('status', '')
+              ->orWhereNotIn(DB::raw('LOWER(TRIM(status))'), [
+                  'inactive', 'dropped', 'cancelled', 'canceled', 'withdrawn', 'rejected',
+              ]);
+        })
+        ->get(['course_id', 'student_id']);
+
+    if ($enrollments->isEmpty()) return [];
+
+    $rawIds = $enrollments->pluck('student_id')->filter()->map(fn ($id) => (int) $id)->unique()->values()->all();
+    $students = DB::table('students')
+        ->select('id', 'user_id', 'batch_year', 'student_code')
+        ->whereIn('user_id', $rawIds)
+        ->orWhereIn('id', $rawIds)
+        ->get();
+
+    $byUserId = $students->whereNotNull('user_id')->keyBy('user_id');
+    $byId = $students->keyBy('id');
+
+    $freqByCourse = [];
+    foreach ($enrollments as $enr) {
+        $cid = (int) $enr->course_id;
+        $sid = (int) $enr->student_id;
+        $stu = $byUserId->get($sid) ?? $byId->get($sid);
+        if (!$stu) continue;
+
+        $y = $this->extractYearNumFromBatch($stu->batch_year ?? '')
+            ?? $this->extractYearNumFromBatch($stu->student_code ?? '');
+        if ($y) {
+            $freqByCourse[$cid][$y] = ($freqByCourse[$cid][$y] ?? 0) + 1;
+        }
+    }
+
+    $result = [];
+    foreach ($freqByCourse as $cid => $yearCounts) {
+        arsort($yearCounts);
+        $years = array_map('strval', array_keys($yearCounts));
+        sort($years);
+        $result[$cid] = [
+            'enrolled_years' => $years,
+            'primary_year' => (string) array_key_first($yearCounts),
         ];
     }
+    return $result;
+}
+
+private function formatCourseItem(Course $course, ?array $yearMeta = null): array
+{
+    $studentsCount = (int) ($course->students_count ?? $course->enrollments_count ?? 0);
+    $enrolledYears = $yearMeta['enrolled_years'] ?? [];
+    $primaryYear = $yearMeta['primary_year'] ?? null;
+
+    return [
+        'id' => $course->id,
+        'course_code' => $course->course_code,
+        'course_name' => $course->course_name,
+        'credit' => (int) ($course->credit ?? 3),
+        'description' => $course->description,
+        'year' => $course->year ?? $primaryYear,
+        'primary_year' => $primaryYear,
+        'enrolled_years' => $enrolledYears,
+        'semester' => $course->semester ?? null,
+        'department_id' => $course->department_id,
+        'department' => $course->department ? [
+            'id' => $course->department->id,
+            'name' => $course->department->department_name,
+            'department_name' => $course->department->department_name,
+        ] : null,
+        'teacher_id' => $course->teacher_id,
+        'students_count' => $studentsCount,
+        'enrollments_count' => $studentsCount,
+        'lessons_count' => (int) ($course->lessons_count ?? 0),
+        'assignments_count' => (int) ($course->assignments_count ?? 0),
+        'quizzes_count' => (int) ($course->quizzes_count ?? 0),
+        'created_at' => $course->created_at,
+        'updated_at' => $course->updated_at,
+    ];
+}
 
     /**
      * ✅ Get all courses taught by the logged-in teacher (គាំទ្រការ Login គណនីតែមួយច្រើននាក់ព្រមគ្នាដោយមិនគាំង 500)
@@ -169,7 +243,12 @@ class TeacherCourseController extends Controller
                     ? trim(($teacher->first_name ?? '') . ' ' . ($teacher->last_name ?? ''))
                     : trim(($user->first_name ?? '') . ' ' . ($user->last_name ?? ''));
 
-                $coursesData = $courses->map(fn ($course) => $this->formatCourseItem($course))->values()->all();
+                $courseYearsMap = $this->buildCourseYearsMap(
+                        $courses->pluck('id')->map(fn ($id) => (int) $id)->all()
+                    );
+                    $coursesData = $courses->map(
+                        fn ($course) => $this->formatCourseItem($course, $courseYearsMap[(int) $course->id] ?? null)
+                    )->values()->all();
 
                 return [
                     'data' => $coursesData,

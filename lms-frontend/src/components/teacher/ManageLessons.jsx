@@ -195,43 +195,44 @@ const resolveTeacherUid = (contextUser, contextTeacher) => {
 const detectStudentYearNum = (student) => {
   if (!student) return null;
 
-  const rawBatch = (
+  const normalizeText = (val) =>
+    (val ?? '')
+      .toString()
+      .replace(/[\u200B-\u200D\uFEFF]/g, '')
+      .replace(/[០-៩]/g, (ch) => String('០១២៣៤៥៦៧៨៩'.indexOf(ch)))
+      .toLowerCase()
+      .trim();
+
+  const rawBatch = normalizeText(
     student.batch_year ??
-    student.year ??
-    student.academic_year ??
-    student.student?.batch_year ??
-    student.student?.year ??
-    student.student?.academic_year ??
-    student.student_profile?.batch_year ??
-    student.student_profile?.year ??
-    ''
-  )
-    .toString()
-    .toLowerCase()
-    .trim();
+      student.year ??
+      student.academic_year ??
+      student.study_year ??
+      student.year_level ??
+      student.student?.batch_year ??
+      student.student?.year ??
+      student.student?.academic_year ??
+      student.student_profile?.batch_year ??
+      student.student_profile?.year ??
+      ''
+  );
 
-  if (/ឆ្នាំទី\s*(?:៤|4)|year\s*(?:4|៤)|\by4\b/.test(rawBatch)) return '4';
-  if (/ឆ្នាំទី\s*(?:៣|3)|year\s*(?:3|៣)|\by3\b/.test(rawBatch)) return '3';
-  if (/ឆ្នាំទី\s*(?:២|2)|year\s*(?:2|២)|\by2\b/.test(rawBatch)) return '2';
-  if (/ឆ្នាំទី\s*(?:១|1)|year\s*(?:1|១)|\by1\b/.test(rawBatch)) return '1';
+  let m =
+    rawBatch.match(/ឆ្នាំ\s*(?:ទី)?\s*([1-4])/) ||
+    rawBatch.match(/(?:year|yr)[\s\-_]*([1-4])/) ||
+    rawBatch.match(/(?:^|[\s\-_(])y([1-4])(?:$|[\s\-_)])/) ||
+    rawBatch.match(/\b([1-4])(?:st|nd|rd|th)\b/) ||
+    rawBatch.match(/^([1-4])$/);
+  if (m) return m[1];
 
-  if (rawBatch === '4' || rawBatch === '៤') return '4';
-  if (rawBatch === '3' || rawBatch === '៣') return '3';
-  if (rawBatch === '2' || rawBatch === '២') return '2';
-  if (rawBatch === '1' || rawBatch === '១') return '1';
-
-  const rawCode = (
+  const rawCode = normalizeText(
     student.student_code ??
-    student.student?.student_code ??
-    student.student_profile?.student_code ??
-    ''
-  )
-    .toString()
-    .toLowerCase();
-  if (/\by4\b|-y4-/.test(rawCode)) return '4';
-  if (/\by3\b|-y3-/.test(rawCode)) return '3';
-  if (/\by2\b|-y2-/.test(rawCode)) return '2';
-  if (/\by1\b|-y1-/.test(rawCode)) return '1';
+      student.student?.student_code ??
+      student.student_profile?.student_code ??
+      ''
+  );
+  m = rawCode.match(/(?:^|[\s\-_(])y([1-4])(?:$|[\s\-_)])/);
+  if (m) return m[1];
 
   return null;
 };
@@ -836,7 +837,14 @@ export default function ManageLessons() {
         }
       }
 
-      const enrolledYears = Object.keys(yearFreq).sort();
+      const backendYears = Array.isArray(course.enrolled_years)
+    ? course.enrolled_years.map((y) => String(y)).filter((y) => ['1', '2', '3', '4'].includes(y))
+    : [];
+
+  const enrolledYears =
+    Object.keys(yearFreq).length > 0
+      ? Object.keys(yearFreq).sort()
+      : Array.from(new Set(backendYears)).sort();
 
       // ✅ ទី១៖ ដាក់អាទិភាពលើឆ្នាំសិក្សារបស់សិស្សដែលបានចុះឈ្មោះរៀនពិតប្រាកដមុនគេ
       let primaryYear = null;
