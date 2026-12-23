@@ -330,19 +330,47 @@ const DEPT_CARD_THEMES = [
 ];
 
 // ✅ អនុគមន៍បម្លែងគ្រប់ទម្រង់ថ្ងៃខែឆ្នាំ (30-04-2005, 30/04/2005, លេខខ្មែរ, ឬលេខ Excel) ទៅជា YYYY-MM-DD
+const KHMER_MONTHS_MAP = {
+  'មករា': 1, 'កុម្ភៈ': 2, 'កុម្ភះ': 2, 'មីនា': 3, 'មេសា': 4,
+  'ឧសភា': 5, 'មិថុនា': 6, 'កក្កដា': 7, 'សីហា': 8,
+  'កញ្ញា': 9, 'តុលា': 10, 'វិច្ឆិកា': 11, 'ធ្នូ': 12,
+};
+
+const isValidCalendarDate = (year, month, day) => {
+  if (year < 1900 || year > 2100 || month < 1 || month > 12 || day < 1 || day > 31) {
+    return false;
+  }
+  const d = new Date(Date.UTC(year, month - 1, day));
+  return (
+    d.getUTCFullYear() === year &&
+    d.getUTCMonth() === month - 1 &&
+    d.getUTCDate() === day
+  );
+};
+
 const formatDateOnly = (dateVal) => {
   if (dateVal === null || dateVal === undefined || dateVal === '') return '';
-  let str = String(dateVal).trim().replace(/^'+/, '');
-  if (!str || str === '-' || str.toLowerCase() === 'null') return '';
+  let str = String(dateVal).trim().replace(/^'+/, '').replace(/\u200B/g, ' ');
+  if (!str || str === '-' || str.toLowerCase() === 'null' || str.toLowerCase() === 'n/a') {
+    return '';
+  }
 
   const khmerDigits = ['០', '១', '២', '៣', '៤', '៥', '៦', '៧', '៨', '៩'];
   khmerDigits.forEach((kd, idx) => {
     str = str.replace(new RegExp(kd, 'g'), String(idx));
   });
 
+  str = str.replace(/(ថ្ងៃទី|ថ្ងៃ|ខែ|ឆ្នាំ)/g, ' ');
+  Object.entries(KHMER_MONTHS_MAP).forEach(([khMonth, num]) => {
+    if (str.includes(khMonth)) {
+      str = str.replace(new RegExp(khMonth, 'g'), `-${num}-`);
+    }
+  });
+  str = str.replace(/\s+/g, ' ').replace(/\s*-\s*/g, '-').trim();
+
   if (str.includes('T')) {
     str = str.split('T')[0];
-  } else if (str.includes(' ') && /^\d{4}-\d{2}-\d{2}\s/.test(str)) {
+  } else if (str.includes(' ') && /^\d{4}-\d{1,2}-\d{1,2}\s/.test(str)) {
     str = str.split(' ')[0];
   }
 
@@ -355,31 +383,71 @@ const formatDateOnly = (dateVal) => {
         return d.toISOString().slice(0, 10);
       }
     }
+    return '';
   }
 
-  const dmyMatch = str.match(/^(\d{1,2})[\/\-\.\s](\d{1,2})[\/\-\.\s](\d{4})$/);
+  const ymdMatch = str.match(/^(\d{4})[\/\-\.\s]+(\d{1,2})[\/\-\.\s]+(\d{1,2})$/);
+  if (ymdMatch) {
+    const year = parseInt(ymdMatch[1], 10);
+    const month = parseInt(ymdMatch[2], 10);
+    const day = parseInt(ymdMatch[3], 10);
+    if (isValidCalendarDate(year, month, day)) {
+      return `${year}-${String(month).padStart(2, '0')}-${String(day).padStart(2, '0')}`;
+    }
+    return '';
+  }
+
+  const dmyMatch = str.match(/^(\d{1,2})[\/\-\.\s]+(\d{1,2})[\/\-\.\s]+(\d{2,4})$/);
   if (dmyMatch) {
     const first = parseInt(dmyMatch[1], 10);
     const second = parseInt(dmyMatch[2], 10);
-    const year = dmyMatch[3];
+    let year = parseInt(dmyMatch[3], 10);
+    if (dmyMatch[3].length === 2) {
+      const currentTwoDigit = new Date().getFullYear() % 100;
+      year = year <= currentTwoDigit ? 2000 + year : 1900 + year;
+    }
     const day = second > 12 && first <= 12 ? second : first;
     const month = second > 12 && first <= 12 ? first : second;
-    return `${year}-${String(month).padStart(2, '0')}-${String(day).padStart(2, '0')}`;
+    if (isValidCalendarDate(year, month, day)) {
+      return `${year}-${String(month).padStart(2, '0')}-${String(day).padStart(2, '0')}`;
+    }
+    return '';
   }
 
-  const ymdMatch = str.match(/^(\d{4})[\/\-\.\s](\d{1,2})[\/\-\.\s](\d{1,2})$/);
-  if (ymdMatch) {
-    return `${ymdMatch[1]}-${String(ymdMatch[2]).padStart(2, '0')}-${String(ymdMatch[3]).padStart(2, '0')}`;
-  }
-
-  return str;
+  return '';
 };
+
+const isTempStudentId = (id) => String(id ?? '').startsWith('temp_');
 
 const getStudentFullName = (person) => {
   if (!person) return '';
   const full = `${person.last_name || ''} ${person.first_name || ''}`.trim();
   if (full) return full;
   return person.full_name || person.name || '';
+};
+
+const resolveKhmerNameParts = (rawLast, rawFirst, rawFull = '') => {
+  const clean = (v) => String(v || '').replace(/\u200B/g, ' ').trim();
+  const last = clean(rawLast);
+  const first = clean(rawFirst);
+  const full = clean(rawFull);
+
+  if (last && first) {
+    return { last_name: last, first_name: first };
+  }
+
+  const combined = full || last || first;
+  if (!combined) return { last_name: '', first_name: '' };
+
+  const parts = combined.split(/\s+/).filter(Boolean);
+  if (parts.length >= 2) {
+    return {
+      last_name: parts[0],
+      first_name: parts.slice(1).join(' '),
+    };
+  }
+
+  return { last_name: last || combined, first_name: first };
 };
 
 const getDepartmentDisplayName = (deptObjOrName) => {
@@ -993,15 +1061,20 @@ const ManageStudentsYear2 = () => {
   // ============================================================================
   // 📌 ផ្នែកទី ៥៖ មុខងារជ្រើសរើសសិស្ស និងដំឡើងឆ្នាំសិក្សា (PROMOTE STUDENTS)
   // ============================================================================
-  const handleSelectAll = (e) => {
+ const handleSelectAll = (e) => {
     if (e.target.checked) {
-      setSelectedStudents(displayedStudents.map((s) => s.id));
+      setSelectedStudents(
+        displayedStudents
+          .filter((s) => !isTempStudentId(s.id))
+          .map((s) => s.id)
+      );
     } else {
       setSelectedStudents([]);
     }
   };
 
   const handleSelectStudent = (id) => {
+    if (isTempStudentId(id)) return;
     setSelectedStudents((prev) =>
       prev.includes(id)
         ? prev.filter((studentId) => studentId !== id)
@@ -1267,65 +1340,126 @@ const ManageStudentsYear2 = () => {
     const finalDepartmentId =
       formData.department_id ||
       (selectedDepartment !== 'all' ? selectedDepartment : '');
-    const fullName = `${formData.first_name || ''} ${formData.last_name || ''}`.trim();
+    const fullName = getStudentFullName(formData);
+    const matchedDept =
+      departmentsByIdMap.get(String(finalDepartmentId)) || null;
 
-    setIsSubmitting(true);
-    try {
-      if (editingStudent) {
-        const resolvedEmail =
-          !formData.email || formData.email.includes('*')
-            ? editingStudent.email
-            : formData.email.trim();
+    const resolvedEmail = editingStudent
+      ? !formData.email || formData.email.includes('*')
+        ? editingStudent.email
+        : formData.email.trim()
+      : formData.email.trim();
 
-        const payload = {};
-        const dataToUpdate = {
-          ...formData,
+    // ✅ ឆែកអ៊ីមែលស្ទួនក្នុងបញ្ជីភ្លាមៗ (0ms) មុននឹងបិទ Modal
+    const normalizedEmail = (resolvedEmail || '').toLowerCase();
+    const isDupLocalEmail =
+      normalizedEmail &&
+      students.some(
+        (s) =>
+          s.email?.toLowerCase() === normalizedEmail &&
+          (!editingStudent || String(s.id) !== String(editingStudent.id))
+      );
+    if (isDupLocalEmail) {
+      setFormError(
+        t(
+          'អ៊ីមែលនេះមានក្នុងប្រព័ន្ធរួចហើយ!',
+          'This email already exists in the system!'
+        )
+      );
+      return;
+    }
+
+    const formSnapshot = { ...formData };
+    const editingSnapshot = editingStudent;
+
+    // ------------------------------------------------------------------
+    // ករណីទី ១៖ កែប្រែព័ត៌មានសិស្ស (0ms Instant Edit)
+    // ------------------------------------------------------------------
+    if (editingSnapshot) {
+      const dataToUpdate = {
+        ...formSnapshot,
+        email: resolvedEmail,
+        department_id: finalDepartmentId,
+      };
+      const payload = {};
+      Object.keys(dataToUpdate).forEach((key) => {
+        if (
+          dataToUpdate[key] !== null &&
+          dataToUpdate[key] !== undefined &&
+          dataToUpdate[key] !== ''
+        ) {
+          payload[key] = dataToUpdate[key];
+        }
+      });
+      payload.role_id = effectiveRoleId;
+      if (!formSnapshot.password) delete payload.password;
+
+      const optimisticUpdated = {
+        ...editingSnapshot,
+        ...dataToUpdate,
+        department: matchedDept || editingSnapshot.department,
+        user: {
+          ...(editingSnapshot.user || {}),
+          status: dataToUpdate.status || editingSnapshot.user?.status || 'active',
           email: resolvedEmail,
-          department_id: finalDepartmentId,
-        };
-        Object.keys(dataToUpdate).forEach((key) => {
-          if (
-            dataToUpdate[key] !== null &&
-            dataToUpdate[key] !== undefined &&
-            dataToUpdate[key] !== ''
-          ) {
-            payload[key] = dataToUpdate[key];
-          }
-        });
-        payload.role_id = effectiveRoleId;
-        if (!formData.password) delete payload.password;
+        },
+        profile_image:
+          editingSnapshot.profile_image ||
+          ADMIN_STUDENTS_Y2_MEM_CACHE.avatarMap[editingSnapshot.id] ||
+          null,
+      };
 
+      setShowModal(false);
+      resetForm();
+
+      setStudents((prev) => {
+        const newList = isYear2Student(optimisticUpdated)
+          ? prev.map((s) =>
+              String(s.id) === String(editingSnapshot.id) ? optimisticUpdated : s
+            )
+          : prev.filter((s) => String(s.id) !== String(editingSnapshot.id));
+        if (page === 1 && !debouncedSearch) {
+          ADMIN_STUDENTS_Y2_MEM_CACHE.students = newList;
+          ADMIN_STUDENTS_Y2_MEM_CACHE.lastSyncedAt = Date.now();
+          safeWriteStudentsStorageMulti(
+            [getStudentsY2CacheKey(currentAdminId), CACHE_KEY_LEGACY_STUDENTS],
+            newList,
+            currentAdminId
+          );
+        }
+        return newList;
+      });
+
+      try {
         const response = await api.put(
-          `/admin/students/${editingStudent.id}`,
+          `/admin/students/${editingSnapshot.id}`,
           payload
         );
         const serverData = response.data?.data || response.data;
-        const updatedStudent = {
-          ...editingStudent,
-          ...dataToUpdate,
-          ...(serverData && typeof serverData === 'object' ? serverData : {}),
-          profile_image:
-            serverData?.profile_image ||
-            editingStudent.profile_image ||
-            ADMIN_STUDENTS_Y2_MEM_CACHE.avatarMap[editingStudent.id],
-        };
-
-        setStudents((prev) => {
-          const newList = isYear2Student(updatedStudent)
-            ? prev.map((s) =>
-                s.id === editingStudent.id ? updatedStudent : s
-              )
-            : prev.filter((s) => s.id !== editingStudent.id);
-          if (page === 1 && !debouncedSearch) {
-            ADMIN_STUDENTS_Y2_MEM_CACHE.students = newList;
-            safeWriteStudentsStorageMulti(
-              [getStudentsY2CacheKey(currentAdminId), CACHE_KEY_LEGACY_STUDENTS],
-              newList,
-              currentAdminId
-            );
-          }
-          return newList;
-        });
+        if (serverData && typeof serverData === 'object') {
+          const syncedStudent = {
+            ...optimisticUpdated,
+            ...serverData,
+            profile_image:
+              serverData.profile_image || optimisticUpdated.profile_image,
+          };
+          setStudents((prev) => {
+            const syncedList = isYear2Student(syncedStudent)
+              ? prev.map((s) =>
+                  String(s.id) === String(editingSnapshot.id) ? syncedStudent : s
+                )
+              : prev.filter((s) => String(s.id) !== String(editingSnapshot.id));
+            if (page === 1 && !debouncedSearch) {
+              ADMIN_STUDENTS_Y2_MEM_CACHE.students = syncedList;
+              safeWriteStudentsStorageMulti(
+                [getStudentsY2CacheKey(currentAdminId), CACHE_KEY_LEGACY_STUDENTS],
+                syncedList,
+                currentAdminId
+              );
+            }
+            return syncedList;
+          });
+        }
 
         pushLocalNotification({
           titleKm: 'បានកែប្រែព័ត៌មានសិស្ស',
@@ -1335,56 +1469,143 @@ const ManageStudentsYear2 = () => {
           category: 'student',
           link: '/students/year-2',
         });
-      } else {
-        const payload = {};
-        const dataWithYear2 = {
-          ...formData,
-          department_id: finalDepartmentId,
-          batch_year: formData.batch_year || 'ឆ្នាំទី2',
-        };
-        Object.keys(dataWithYear2).forEach((key) => {
-          if (
-            dataWithYear2[key] !== null &&
-            dataWithYear2[key] !== undefined &&
-            dataWithYear2[key] !== ''
-          ) {
-            payload[key] = dataWithYear2[key];
+      } catch (error) {
+        console.error('Update student error:', error.response?.data || error);
+        setStudents((prev) => {
+          const exists = prev.some(
+            (s) => String(s.id) === String(editingSnapshot.id)
+          );
+          const rolledBack = exists
+            ? prev.map((s) =>
+                String(s.id) === String(editingSnapshot.id) ? editingSnapshot : s
+              )
+            : [editingSnapshot, ...prev];
+          if (page === 1 && !debouncedSearch) {
+            ADMIN_STUDENTS_Y2_MEM_CACHE.students = rolledBack;
+            safeWriteStudentsStorageMulti(
+              [getStudentsY2CacheKey(currentAdminId), CACHE_KEY_LEGACY_STUDENTS],
+              rolledBack,
+              currentAdminId
+            );
           }
+          return rolledBack;
         });
-        payload.role_id = effectiveRoleId;
 
-        const response = await api.post('/admin/students', payload);
-        const newStudent = response.data?.data || response.data;
-
-        if (isYear2Student(newStudent)) {
-          setStudents((prev) => {
-            const newList = [newStudent, ...prev].slice(0, perPage);
-            if (page === 1 && !debouncedSearch) {
-              ADMIN_STUDENTS_Y2_MEM_CACHE.students = newList;
-              safeWriteStudentsStorageMulti(
-                [getStudentsY2CacheKey(currentAdminId), CACHE_KEY_LEGACY_STUDENTS],
-                newList,
-                currentAdminId
-              );
-            }
-            return newList;
-          });
-        }
-
-        pushLocalNotification({
-          titleKm: 'បានបង្កើតគណនីសិស្សថ្មី',
-          titleEn: 'New Student Created',
-          descKm: `គណនីសិស្សឆ្នាំទី២ «${fullName}» ត្រូវបានបង្កើតចូលក្នុងប្រព័ន្ធជោគជ័យ។`,
-          descEn: `Year 2 student "${fullName}" has been created successfully.`,
-          category: 'student',
-          link: '/students/year-2',
-        });
+        const apiErrors = error.response?.data?.errors;
+        const firstValidationMsg = apiErrors
+          ? Object.values(apiErrors).flat()[0]
+          : null;
+        const errMsg =
+          firstValidationMsg ||
+          error.response?.data?.message ||
+          t(
+            'មិនអាចកែប្រែទិន្នន័យសិស្សបានទេ (អ៊ីមែល ឬអត្តលេខអាចស្ទួន)!',
+            'Could not update student data (email or code may already exist)!'
+          );
+        setEditingStudent(editingSnapshot);
+        setFormData(formSnapshot);
+        setFormError(String(errMsg));
+        setShowModal(true);
       }
-      setShowModal(false);
-      resetForm();
-      fetchStudents(true);
+      return;
+    }
+
+    // ------------------------------------------------------------------
+    // ករណីទី ២៖ បង្កើតសិស្សថ្មី (0ms Instant Create)
+    // ------------------------------------------------------------------
+    const dataWithYear2 = {
+      ...formSnapshot,
+      email: resolvedEmail,
+      department_id: finalDepartmentId,
+      batch_year: formSnapshot.batch_year || 'ឆ្នាំទី2',
+    };
+    const payload = {};
+    Object.keys(dataWithYear2).forEach((key) => {
+      if (
+        dataWithYear2[key] !== null &&
+        dataWithYear2[key] !== undefined &&
+        dataWithYear2[key] !== ''
+      ) {
+        payload[key] = dataWithYear2[key];
+      }
+    });
+    payload.role_id = effectiveRoleId;
+
+    const tempId = `temp_std_${Date.now()}`;
+    const optimisticNewStudent = {
+      ...dataWithYear2,
+      id: tempId,
+      student_code: dataWithYear2.student_code || '...',
+      department: matchedDept,
+      user: {
+        status: dataWithYear2.status || 'active',
+        email: resolvedEmail,
+      },
+      profile_image: null,
+    };
+
+    setShowModal(false);
+    resetForm();
+
+    if (isYear2Student(optimisticNewStudent)) {
+      const nextMeta = { ...meta, total: (meta.total || 0) + 1 };
+      setMeta(nextMeta);
+      ADMIN_STUDENTS_Y2_MEM_CACHE.meta = nextMeta;
+
+      setStudents((prev) => {
+        const newList = [optimisticNewStudent, ...prev].slice(0, perPage);
+        if (page === 1 && !debouncedSearch) {
+          ADMIN_STUDENTS_Y2_MEM_CACHE.students = newList;
+          ADMIN_STUDENTS_Y2_MEM_CACHE.lastSyncedAt = Date.now();
+        }
+        return newList;
+      });
+    }
+
+    try {
+      const response = await api.post('/admin/students', payload);
+      const createdStudent = response.data?.data || response.data;
+
+      setStudents((prev) => {
+        const syncedList = isYear2Student(createdStudent)
+          ? prev.map((s) => (s.id === tempId ? createdStudent : s))
+          : prev.filter((s) => s.id !== tempId);
+        if (page === 1 && !debouncedSearch) {
+          ADMIN_STUDENTS_Y2_MEM_CACHE.students = syncedList;
+          ADMIN_STUDENTS_Y2_MEM_CACHE.lastSyncedAt = Date.now();
+          safeWriteStudentsStorageMulti(
+            [getStudentsY2CacheKey(currentAdminId), CACHE_KEY_LEGACY_STUDENTS],
+            syncedList,
+            currentAdminId
+          );
+        }
+        return syncedList;
+      });
+
+      try {
+        localStorage.removeItem(getAllStudentsCacheKey(currentAdminId));
+        localStorage.removeItem(CACHE_KEY_SHARED_STUDENTS);
+      } catch {}
+
+      pushLocalNotification({
+        titleKm: 'បានបង្កើតគណនីសិស្សថ្មី',
+        titleEn: 'New Student Created',
+        descKm: `គណនីសិស្សឆ្នាំទី២ «${fullName}» ត្រូវបានបង្កើតចូលក្នុងប្រព័ន្ធជោគជ័យ។`,
+        descEn: `Year 2 student "${fullName}" has been created successfully.`,
+        category: 'student',
+        link: '/students/year-2',
+      });
     } catch (error) {
-      console.error('Submit student error:', error);
+      console.error('Create student error:', error.response?.data || error);
+      setStudents((prev) => {
+        const rolledBack = prev.filter((s) => s.id !== tempId);
+        if (page === 1 && !debouncedSearch) {
+          ADMIN_STUDENTS_Y2_MEM_CACHE.students = rolledBack;
+        }
+        return rolledBack;
+      });
+      setMeta((prev) => ({ ...prev, total: Math.max(0, (prev.total || 1) - 1) }));
+
       const apiErrors = error.response?.data?.errors;
       const firstValidationMsg = apiErrors
         ? Object.values(apiErrors).flat()[0]
@@ -1396,56 +1617,70 @@ const ManageStudentsYear2 = () => {
           'មិនអាចរក្សាទុកទិន្នន័យសិស្សបានទេ (អ៊ីមែល ឬអត្តលេខអាចស្ទួន)!',
           'Could not save student data (email or student code may already exist)!'
         );
+      setEditingStudent(null);
+      setFormData(formSnapshot);
       setFormError(String(errMsg));
-    } finally {
-      setIsSubmitting(false);
+      setShowModal(true);
     }
   };
 
  const handleDeleteClick = (student) => {
+  if (!student || isTempStudentId(student.id)) return;
     setDeleteError('');
     setStudentToDelete(student);
     setShowDeleteModal(true);
   };
 
-  const confirmDelete = async () => {
-    if (!studentToDelete || isDeleting) return;
-    const deletedId = studentToDelete.id;
-    const deletedName = getStudentFullName(studentToDelete);
+ const confirmDelete = async () => {
+    if (!studentToDelete || isTempStudentId(studentToDelete.id)) return;
+    const targetStudent = studentToDelete;
+    const deletedId = targetStudent.id;
+    const deletedName = getStudentFullName(targetStudent);
 
-    setIsDeleting(true);
+    setShowDeleteModal(false);
+    setStudentToDelete(null);
     setDeleteError('');
+
+    const newMeta = { ...meta, total: Math.max(0, (meta.total || 1) - 1) };
+    setMeta(newMeta);
+    ADMIN_STUDENTS_Y2_MEM_CACHE.meta = newMeta;
+
+    setStudents((prev) => {
+      const newList = prev.filter((s) => String(s.id) !== String(deletedId));
+      if (page === 1 && !debouncedSearch) {
+        ADMIN_STUDENTS_Y2_MEM_CACHE.students = newList;
+        safeWriteStudentsStorageMulti(
+          [getStudentsY2CacheKey(currentAdminId), CACHE_KEY_LEGACY_STUDENTS],
+          newList,
+          currentAdminId,
+          newMeta
+        );
+      } else if (Array.isArray(ADMIN_STUDENTS_Y2_MEM_CACHE.students)) {
+        const syncedCache = ADMIN_STUDENTS_Y2_MEM_CACHE.students.filter(
+          (s) => String(s.id) !== String(deletedId)
+        );
+        ADMIN_STUDENTS_Y2_MEM_CACHE.students = syncedCache;
+        safeWriteStudentsStorageMulti(
+          [getStudentsY2CacheKey(currentAdminId), CACHE_KEY_LEGACY_STUDENTS],
+          syncedCache,
+          currentAdminId,
+          newMeta
+        );
+      }
+      return newList;
+    });
+
+    setSelectedStudents((prev) =>
+      prev.filter((id) => String(id) !== String(deletedId))
+    );
 
     try {
       await api.delete(`/admin/students/${deletedId}`);
-
-      const newMeta = { ...meta, total: Math.max(0, (meta.total || 1) - 1) };
-      setMeta(newMeta);
-      ADMIN_STUDENTS_Y2_MEM_CACHE.meta = newMeta;
-
-      setStudents((prev) => {
-        const newList = prev.filter((s) => s.id !== deletedId);
-        if (page === 1 && !debouncedSearch) {
-          ADMIN_STUDENTS_Y2_MEM_CACHE.students = newList;
-          safeWriteStudentsStorageMulti(
-            [getStudentsY2CacheKey(currentAdminId), CACHE_KEY_LEGACY_STUDENTS],
-            newList,
-            currentAdminId,
-            newMeta
-          );
-        }
-        return newList;
-      });
-
-      setSelectedStudents((prev) => prev.filter((id) => id !== deletedId));
 
       try {
         localStorage.removeItem(getAllStudentsCacheKey(currentAdminId));
         localStorage.removeItem(CACHE_KEY_SHARED_STUDENTS);
       } catch {}
-
-      setShowDeleteModal(false);
-      setStudentToDelete(null);
 
       pushLocalNotification({
         titleKm: 'បានលុបគណនីសិស្ស',
@@ -1457,15 +1692,34 @@ const ManageStudentsYear2 = () => {
       });
     } catch (error) {
       console.error('Failed to delete student:', error.response?.data || error);
+      const restoredMeta = { ...newMeta, total: (newMeta.total || 0) + 1 };
+      setMeta(restoredMeta);
+      ADMIN_STUDENTS_Y2_MEM_CACHE.meta = restoredMeta;
+
+      setStudents((prev) => {
+        if (prev.some((s) => String(s.id) === String(deletedId))) return prev;
+        const restored = [targetStudent, ...prev];
+        if (page === 1 && !debouncedSearch) {
+          ADMIN_STUDENTS_Y2_MEM_CACHE.students = restored;
+          safeWriteStudentsStorageMulti(
+            [getStudentsY2CacheKey(currentAdminId), CACHE_KEY_LEGACY_STUDENTS],
+            restored,
+            currentAdminId,
+            restoredMeta
+          );
+        }
+        return restored;
+      });
+
       const errMsg =
         error.response?.data?.message ||
         t(
           'មិនអាចលុបគណនីសិស្សនេះបានទេ សូមពិនិត្យម្ដងទៀត!',
           'Failed to delete this student account!'
         );
+      setStudentToDelete(targetStudent);
       setDeleteError(String(errMsg));
-    } finally {
-      setIsDeleting(false);
+      setShowDeleteModal(true);
     }
   };
 
@@ -1497,6 +1751,7 @@ const ManageStudentsYear2 = () => {
   };
 
   const openEditModal = (student) => {
+    if (!student || isTempStudentId(student.id)) return;
     setFormError('');
     setEditingStudent(student);
     setFormData({
@@ -1522,6 +1777,7 @@ const ManageStudentsYear2 = () => {
   // 📌 ផ្នែកទី ៧៖ មុខងារចុះឈ្មោះមុខវិជ្ជាល្បឿន 0ms
   // ============================================================================
   const openEnrollmentModal = async (student) => {
+    if (!student || isTempStudentId(student.id)) return;
     setSelectedStudent(student);
     setSelectedCoursesToEnroll([]);
     setEnrollCourseSearch('');
@@ -2084,7 +2340,7 @@ const ManageStudentsYear2 = () => {
       'កម្រិតសិក្សា': 'បរិញ្ញាបត្រ',
       'វេនសិក្សា': defaultShiftKm,
       'អាសយដ្ឋាន': '',
-      'ថ្ងៃខែឆ្នាំកំណើត': '',
+      'ថ្ងៃខែឆ្នាំកំណើត (ថ្ងៃ-ខែ-ឆ្នាំ)': '',
       'ពាក្យសម្ងាត់': '',
     });
 
@@ -2142,23 +2398,38 @@ const ManageStudentsYear2 = () => {
     return found ? found.id : null;
   };
 
-  const normalizeHeaderKey = (key) => {
+ const normalizeHeaderKey = (key) => {
     const k = key.toString().trim().toLowerCase();
-    if (k.includes('first') || k.includes('នាមខ្លួន')) return 'first_name';
-    if (k.includes('last') || k.includes('នាមត្រកូល')) return 'last_name';
-    if (k.includes('email') || k.includes('អ៊ីមែល')) return 'email';
-    if (k.includes('phone') || k.includes('ទូរស័ព្ទ')) return 'phone';
-    if (k.includes('code') || k.includes('អត្តលេខ')) return 'student_code';
-    if (k.includes('gender') || k.includes('ភេទ')) return 'gender';
-    if (k.includes('department') || k.includes('ដេប៉ាតឺម៉ង់'))
+    // ✅ ឆែក «ថ្ងៃខែឆ្នាំកំណើត» មុន «ឆ្នាំសិក្សា»
+    if (k.includes('birth') || k.includes('កំណើត') || k.includes('dob'))
+      return 'date_of_birth';
+    if (
+      k.includes('department') ||
+      k.includes('ដេប៉ាតឺម៉ង់') ||
+      k.includes('ជំនាញ')
+    )
       return 'department';
+    if (k.includes('first') || k.includes('នាមខ្លួន')) return 'first_name';
+    if (k.includes('last') || k.includes('នាមត្រកូល') || k.includes('គោត្តនាម'))
+      return 'last_name';
+    if (k.includes('full') || k.includes('ឈ្មោះ') || k.includes('name'))
+      return 'full_name';
+    if (
+      k.includes('email') ||
+      k.includes('អ៊ីមែល') ||
+      k.includes('អ៊ីម៉ែល') ||
+      k.includes('អីមែល')
+    )
+      return 'email';
+    if (k.includes('phone') || k.includes('ទូរស័ព្ទ')) return 'phone';
+    if (k.includes('code') || k.includes('អត្តលេខ') || k.includes('លេខកូដ'))
+      return 'student_code';
+    if (k.includes('gender') || k.includes('ភេទ')) return 'gender';
     if (k.includes('batch') || k.includes('ជំនាន់') || k.includes('ឆ្នាំ'))
       return 'batch_year';
     if (k.includes('degree') || k.includes('កម្រិត')) return 'degree_level';
     if (k.includes('shift') || k.includes('វេន')) return 'study_shift';
     if (k.includes('address') || k.includes('អាសយដ្ឋាន')) return 'address';
-    if (k.includes('birth') || k.includes('កំណើត') || k.includes('dob'))
-      return 'date_of_birth';
     if (k.includes('password') || k.includes('ពាក្យសម្ងាត់')) return 'password';
     if (k.includes('status') || k.includes('ស្ថានភាព')) return 'status';
     return key;
@@ -2193,6 +2464,7 @@ const ManageStudentsYear2 = () => {
             return Boolean(
               item.first_name ||
                 item.last_name ||
+                item.full_name ||
                 item.email ||
                 item.student_code ||
                 item.phone
@@ -2220,6 +2492,15 @@ const ManageStudentsYear2 = () => {
           Object.keys(row).forEach((k) => {
             item[normalizeHeaderKey(k)] = row[k]?.toString().trim();
           });
+
+          // ✅ ១. បំបែក និងរក្សាឈ្មោះតាមទម្លាប់ខ្មែរ (នាមត្រកូលនៅមុខ នាមខ្លួននៅក្រោយ)
+          const { last_name: resolvedLast, first_name: resolvedFirst } =
+            resolveKhmerNameParts(item.last_name, item.first_name, item.full_name);
+          item.last_name = resolvedLast;
+          item.first_name = resolvedFirst;
+
+          // ✅ ២. សម្អាតដកឃ្លាចេញពីអ៊ីមែលមុនឆែក
+          item.email = (item.email || '').replace(/\s+/g, '').trim();
 
           const errors = [];
           if (!item.first_name)
@@ -2275,12 +2556,14 @@ const ManageStudentsYear2 = () => {
             cleanPassword = '12345678';
           }
 
-          let cleanBatchYear = (item.batch_year || '').trim();
+         let cleanBatchYear = (item.batch_year || '').trim();
           if (
             !cleanBatchYear ||
             /^ជំនាន់ទី\s*,\s*ឆ្នាំទី[២2]$/.test(cleanBatchYear)
           ) {
             cleanBatchYear = 'ឆ្នាំទី2';
+          } else if (!isYear2Student({ batch_year: cleanBatchYear })) {
+            cleanBatchYear = `${cleanBatchYear}, ឆ្នាំទី2`;
           }
 
           const normalizedDob = formatDateOnly(item.date_of_birth);
@@ -2325,7 +2608,7 @@ const ManageStudentsYear2 = () => {
     reader.readAsArrayBuffer(file);
   };
 
-  const handleConfirmImport = async () => {
+ const handleConfirmImport = async () => {
     if (!importPreview || importPreview.length === 0 || isImporting) return;
     const validItems = importPreview
       .filter((r) => r.isValid)
@@ -2334,42 +2617,118 @@ const ManageStudentsYear2 = () => {
       return;
     }
 
-    setIsImporting(true);
+    const previewSnapshot = [...importPreview];
+    const fileNameSnapshot = selectedFileName;
+    const tempBatchPrefix = `temp_imp_${Date.now()}_`;
+
+    const optimisticRows = validItems.map((item, idx) => ({
+      ...item,
+      id: `${tempBatchPrefix}${idx}`,
+      student_code: item.student_code || '...',
+      department: departmentsByIdMap.get(String(item.department_id)) || null,
+      user: {
+        status: item.status || 'active',
+        email: item.email,
+      },
+      profile_image: null,
+    }));
+
+    setShowImportModal(false);
+    setImportPreview([]);
+    setSelectedFileName('');
     setImportError('');
+
+    setStudents((prev) => [...optimisticRows, ...prev].slice(0, perPage));
+    setMeta((prev) => ({
+      ...prev,
+      total: (prev.total || 0) + optimisticRows.length,
+    }));
+
     try {
-      await api.post('/admin/students/import', { students: validItems });
+      const response = await api.post('/admin/students/import', {
+        students: validItems,
+      });
+
+      const importedCount = Number(response.data?.imported_count ?? 0);
+      const skippedList = Array.isArray(response.data?.skipped)
+        ? response.data.skipped
+        : [];
+
+      if (importedCount === 0) {
+        setStudents((prev) =>
+          prev.filter((s) => !String(s.id).startsWith(tempBatchPrefix))
+        );
+        setMeta((prev) => ({
+          ...prev,
+          total: Math.max(0, (prev.total || 0) - optimisticRows.length),
+        }));
+
+        const firstSkip = skippedList[0];
+        const skipDetail = firstSkip
+          ? ` (${firstSkip.email}: ${firstSkip.reason})`
+          : '';
+        setImportPreview(previewSnapshot);
+        setSelectedFileName(fileNameSnapshot);
+        setImportError(
+          t(
+            `មិនមានសិស្សថ្មីត្រូវបាននាំចូលទេ ដោយសារអ៊ីមែលទាំង ${skippedList.length || validItems.length} នាក់មានក្នុងប្រព័ន្ធរួចហើយ${skipDetail}`,
+            `No new students were imported because all ${skippedList.length || validItems.length} emails already exist in the system${skipDetail}`
+          )
+        );
+        setShowImportModal(true);
+        return;
+      }
+
+      ADMIN_STUDENTS_Y2_MEM_CACHE.lastSyncedAt = 0;
       try {
         sessionStorage.removeItem(getStudentsY2CacheKey(currentAdminId));
         localStorage.removeItem(getStudentsY2CacheKey(currentAdminId));
         localStorage.removeItem(getStudentsY2MetaCacheKey(currentAdminId));
         localStorage.removeItem(CACHE_KEY_LEGACY_STUDENTS);
         localStorage.removeItem(CACHE_KEY_LEGACY_META);
+        localStorage.removeItem(getAllStudentsCacheKey(currentAdminId));
+        localStorage.removeItem(CACHE_KEY_SHARED_STUDENTS);
       } catch (e) {}
 
       pushLocalNotification({
         titleKm: 'បាននាំចូលទិន្នន័យសិស្សពី Excel',
         titleEn: 'Students Imported from Excel',
-        descKm: `ទិន្នន័យសិស្សចំនួន ${validItems.length} នាក់ត្រូវបាននាំចូល និងធ្វើបច្ចុប្បន្នភាពរួចរាល់។`,
-        descEn: `${validItems.length} students were successfully imported/updated.`,
+        descKm: `ទិន្នន័យសិស្សចំនួន ${importedCount} នាក់ត្រូវបាននាំចូលរួចរាល់${
+          skippedList.length > 0 ? ` (រំលង ${skippedList.length} នាក់ស្ទួន)` : ''
+        }។`,
+        descEn: `${importedCount} students were successfully imported${
+          skippedList.length > 0 ? ` (${skippedList.length} skipped)` : ''
+        }.`,
         category: 'import',
         link: '/students/year-2',
       });
 
-      setShowImportModal(false);
-      setImportPreview([]);
-      setSelectedFileName('');
       fetchStudents(true);
     } catch (error) {
-      console.error('Import Error:', error);
+      console.error('Import Error:', error.response?.data || error);
+      setStudents((prev) =>
+        prev.filter((s) => !String(s.id).startsWith(tempBatchPrefix))
+      );
+      setMeta((prev) => ({
+        ...prev,
+        total: Math.max(0, (prev.total || 0) - optimisticRows.length),
+      }));
+
+      const apiErrors = error.response?.data?.errors;
+      const firstValidationMsg = apiErrors
+        ? Object.values(apiErrors).flat()[0]
+        : null;
       const errMsg =
+        firstValidationMsg ||
         error.response?.data?.message ||
         t(
           'មានបញ្ហាក្នុងការនាំចូលទិន្នន័យសិស្ស!',
           'Error importing students!'
         );
+      setImportPreview(previewSnapshot);
+      setSelectedFileName(fileNameSnapshot);
       setImportError(String(errMsg));
-    } finally {
-      setIsImporting(false);
+      setShowImportModal(true);
     }
   };
 
@@ -4574,7 +4933,8 @@ const ManageStudentsYear2 = () => {
                 {t('បញ្ជាក់ការលុប', 'Confirm Deletion')}
               </h3>
             </div>
-            <p className="std-text-secondary text-sm font-medium text-gray-600 mb-6 leading-relaxed">
+
+            <p className="std-text-secondary text-sm font-medium text-gray-600 mb-4 leading-relaxed">
               {t(
                 'តើលោកអ្នកប្រាកដជាចង់លុបគណនីសិស្សឈ្មោះ',
                 'Are you sure you want to delete student'
@@ -4584,21 +4944,31 @@ const ManageStudentsYear2 = () => {
                 {getStudentFullName(studentToDelete)}
               </span>
               » {t('នេះមែនទេ?', 'this student?')}
-              <br />
-              <br />
-              <span className="std-warning-box text-rose-500 text-xs font-bold bg-rose-50 p-3 rounded-lg border border-rose-100 block">
+            </p>
+
+            {deleteError ? (
+              <div className="std-warning-box mb-6 p-3.5 bg-rose-50 border border-rose-200 rounded-xl flex items-start gap-2.5 text-rose-600 animate-fadeIn">
+                <ExclamationCircleIcon className="h-5 w-5 shrink-0 mt-0.5" />
+                <p className="text-xs font-bold leading-relaxed">
+                  {deleteError}
+                </p>
+              </div>
+            ) : (
+              <div className="std-warning-box mb-6 text-rose-500 text-xs font-bold bg-rose-50 p-3 rounded-lg border border-rose-100">
                 {t(
                   '* ទិន្នន័យ ការចុះឈ្មោះ និងប្រវត្តិរបស់សិស្សនេះនឹងត្រូវបាត់បង់ពីប្រព័ន្ធ។',
                   '* Data, enrollments, and history of this student will be lost.'
                 )}
-              </span>
-            </p>
+              </div>
+            )}
+
             <div className="flex justify-end space-x-3">
               <button
                 type="button"
                 onClick={() => {
                   setShowDeleteModal(false);
                   setStudentToDelete(null);
+                  setDeleteError('');
                 }}
                 disabled={isDeleting}
                 className="std-cancel-btn px-5 py-2.5 text-sm font-bold text-gray-700 bg-white border border-gray-200 rounded-xl hover:bg-gray-50 transition-colors cursor-pointer disabled:opacity-50"
