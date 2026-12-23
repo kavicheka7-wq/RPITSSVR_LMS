@@ -70,20 +70,30 @@ const readStorageJson = (key, fallback) => {
 };
 
 // ✅ លុបជួរឈរ file_data (Base64 ធំៗ) ចេញពីមេរៀនមុនពេល Save ចូល localStorage ការពារ QuotaExceededError
+const isTempId = (id) => String(id ?? '').startsWith('temp_');
+
+// ✅ លុបជួរឈរ file_data (Base64 ធំៗ) និងធាតុបណ្ដោះអាសន្ន temp_/blob: ចេញមុន Save ចូល localStorage
 const stripHeavyDataFromLessons = (lessonsList) => {
   if (!Array.isArray(lessonsList)) return [];
-  return lessonsList.map((lsn) => {
-    if (!lsn || typeof lsn !== 'object') return lsn;
-    const copy = { ...lsn };
-    if (Array.isArray(copy.files)) {
-      copy.files = copy.files.map((f) => {
-        if (!f || typeof f !== 'object') return f;
-        const { file_data, ...restFile } = f;
-        return restFile;
-      });
-    }
-    return copy;
-  });
+  return lessonsList
+    .filter((lsn) => lsn && !isTempId(lsn.id))
+    .map((lsn) => {
+      if (typeof lsn !== 'object') return lsn;
+      const copy = { ...lsn };
+      if (Array.isArray(copy.files)) {
+        copy.files = copy.files
+          .filter((f) => f && !isTempId(f.id))
+          .map((f) => {
+            if (typeof f !== 'object') return f;
+            const { file_data, ...restFile } = f;
+            return restFile;
+          });
+      }
+      if (Array.isArray(copy.videos)) {
+        copy.videos = copy.videos.filter((v) => v && !isTempId(v.id));
+      }
+      return copy;
+    });
 };
 
 // ✅ លុបរូបភាព Base64 ធំៗចេញពីបញ្ជីសិស្សមុនពេល Save ចូល localStorage
@@ -324,6 +334,7 @@ export default function ManageLessons() {
   const [searchParams] = useSearchParams();
   const abortControllerRef = useRef(null);
   const isBusyRef = useRef(false);
+  const pendingBgSyncRef = useRef(0);
 
   const initialRouteCourseId =
     searchParams.get('course_id') || location.state?.courseId || '';
@@ -458,7 +469,7 @@ export default function ManageLessons() {
   });
 
   const [selectedFiles, setSelectedFiles] = useState([]);
-  const [youtubeVideo, setYoutubeVideo] = useState({ title: '', url: '' });
+  const [youtubeVideo, setYoutubeVideo] = useState({ title: '', url: '', file: null });
 
   useEffect(() => {
     isBusyRef.current = Boolean(
@@ -509,7 +520,7 @@ export default function ManageLessons() {
   // ============================================================================
   const fetchAllLessonsData = useCallback(
     async (forceRefresh = false) => {
-      if (isBusyRef.current) return;
+      if (isBusyRef.current || pendingBgSyncRef.current > 0) return;
 
       if (!forceRefresh) {
         const cachedLsn = readStorageJson(getLessonsCacheKey(currentTeacherId), null);
@@ -543,7 +554,7 @@ export default function ManageLessons() {
         LESSONS_MEM_CACHE.lessons.length > 0 &&
         Array.isArray(LESSONS_MEM_CACHE.courses) &&
         LESSONS_MEM_CACHE.courses.length > 0 &&
-        now - LESSONS_MEM_CACHE.lastSyncedAt < 2000
+        now - LESSONS_MEM_CACHE.lastSyncedAt < 10000
       ) {
         return;
       }
@@ -560,7 +571,7 @@ export default function ManageLessons() {
         .then((lsnRes) => {
           if (
             controller.signal.aborted ||
-            isBusyRef.current ||
+            isBusyRef.current || pendingBgSyncRef.current > 0 ||
             lsnRes.data?.error_debug
           ) {
             return;
@@ -678,17 +689,22 @@ export default function ManageLessons() {
       if (
         document.visibilityState === 'visible' &&
         !isBusyRef.current &&
-        Date.now() - LESSONS_MEM_CACHE.lastSyncedAt > 2000
+        pendingBgSyncRef.current === 0 &&
+        Date.now() - LESSONS_MEM_CACHE.lastSyncedAt > 5000
       ) {
         fetchAllLessonsData(true);
       }
     };
 
     const syncInterval = setInterval(() => {
-      if (document.visibilityState === 'visible' && !isBusyRef.current) {
+      if (
+        document.visibilityState === 'visible' &&
+        !isBusyRef.current &&
+        pendingBgSyncRef.current === 0
+      ) {
         fetchAllLessonsData(true);
       }
-    }, 10000);
+    }, 60000);
 
     window.addEventListener('focus', handleVisibilityOrFocus);
     document.addEventListener('visibilitychange', handleVisibilityOrFocus);
@@ -1004,11 +1020,12 @@ export default function ManageLessons() {
       description: '',
     });
     setSelectedFiles([]);
-    setYoutubeVideo({ title: '', url: '' });
+    setYoutubeVideo({ title: '', url: '', file: null });
     setShowAddModal(true);
   };
 
   const openEditModal = (lesson) => {
+    if (!lesson || isTempId(lesson.id)) return;
     setFormError('');
     setEditingLesson(lesson);
     setFormData({
@@ -1018,7 +1035,7 @@ export default function ManageLessons() {
       description: lesson.description || '',
     });
     setSelectedFiles([]);
-    setYoutubeVideo({ title: '', url: '' });
+    setYoutubeVideo({ title: '', url: '', file: null });
     setShowAddModal(true);
   };
 
@@ -1059,7 +1076,7 @@ export default function ManageLessons() {
   // ============================================================================
   // 📌 ផ្នែកទី៤៖ មុខងារបង្កើត កែប្រែ លុបមេរៀន និងផ្ទុកហ្វាល់ (0ms Optimistic UI Update)
   // ============================================================================
-  const handleSubmit = async (e) => {
+ const handleSubmit = async (e) => {
     e.preventDefault();
     if (isSubmitting) return;
     setFormError('');
@@ -1073,7 +1090,10 @@ export default function ManageLessons() {
 
     if (!payload.title || !payload.course_id) {
       setFormError(
-        t('សូមបំពេញចំណងជើងមេរៀន និងជ្រើសរើសមុខវិជ្ជា!', 'Please fill in lesson title and select a course!')
+        t(
+          'សូមបំពេញចំណងជើងមេរៀន និងជ្រើសរើសមុខវិជ្ជា!',
+          'Please fill in lesson title and select a course!'
+        )
       );
       return;
     }
@@ -1083,20 +1103,171 @@ export default function ManageLessons() {
     );
     const courseName = targetCourse?.course_name || '';
 
+    const formSnapshot = { ...formData };
+    const editingSnapshot = editingLesson;
     const filesToUpload = [...selectedFiles];
-    const ytToUpload = { ...youtubeVideo };
+    const ytToUpload = {
+      title: youtubeVideo.title || '',
+      url: videoInputMode === 'url' ? youtubeVideo.url || '' : '',
+      file: videoInputMode === 'file' ? youtubeVideo.file || null : null,
+    };
 
-    setIsSubmitting(true);
-    try {
-      let savedLesson = null;
+    const autoYtTitle =
+      ytToUpload.title.trim() ||
+      ytToUpload.file?.name ||
+      payload.title ||
+      'Video Link';
 
-      if (editingLesson) {
-        const res = await api.put(`/teacher/lessons/${editingLesson.id}`, payload);
-        savedLesson = res.data?.lesson || res.data?.data || {
-          ...editingLesson,
-          ...payload,
-          course: targetCourse || editingLesson.course,
-        };
+    const hasVideoToUpload = Boolean(ytToUpload.url.trim() || ytToUpload.file);
+
+    const buildUploadTasks = (realLessonId) => {
+      const tasks = [];
+      if (filesToUpload.length > 0 && realLessonId) {
+        filesToUpload.forEach((file) => {
+          const filePayload = new FormData();
+          filePayload.append('lesson_id', realLessonId);
+          filePayload.append('file', file);
+          tasks.push(
+            api
+              .post('/teacher/lessons/file', filePayload, {
+                headers: { 'Content-Type': undefined },
+              })
+              .catch((err) => {
+                console.error('File upload failed', err);
+                setMediaErrorMsg(
+                  err.response?.data?.message ||
+                    t(
+                      `មិនអាចផ្ទុកឡើងឯកសារ «${file.name}» បានទេ!`,
+                      `Could not upload file "${file.name}"!`
+                    )
+                );
+              })
+          );
+        });
+      }
+
+      if (hasVideoToUpload && realLessonId) {
+        const videoPayload = new FormData();
+        videoPayload.append('lesson_id', realLessonId);
+        videoPayload.append('title', autoYtTitle);
+        if (ytToUpload.url.trim()) {
+          videoPayload.append('video_url', ytToUpload.url.trim());
+        }
+        if (ytToUpload.file) {
+          videoPayload.append('video', ytToUpload.file);
+        }
+        tasks.push(
+          api
+            .post('/teacher/lessons/video', videoPayload, {
+              headers: { 'Content-Type': undefined },
+            })
+            .catch((err) => {
+              console.error('Video upload failed', err);
+              setMediaErrorMsg(
+                err.response?.data?.message ||
+                  t('មិនអាចផ្ទុកឡើងវីដេអូបានទេ!', 'Could not upload video!')
+              );
+            })
+        );
+      }
+      return tasks;
+    };
+
+    // ✅ បិទផ្ទាំង Modal ភ្លាមៗក្នុង 0ms
+    setShowAddModal(false);
+    setSelectedFiles([]);
+    setYoutubeVideo({ title: '', url: '', file: null });
+    setMediaErrorMsg('');
+
+    // ------------------------------------------------------------------
+    // ករណីទី ១៖ កែប្រែមេរៀន (0ms Instant Edit + រក្សាទុកឯកសារ/វីដេអូចាស់)
+    // ------------------------------------------------------------------
+    if (editingSnapshot) {
+      const lessonId = editingSnapshot.id;
+      const existingFiles = Array.isArray(editingSnapshot.files)
+        ? editingSnapshot.files
+        : [];
+      const existingVideos = Array.isArray(editingSnapshot.videos)
+        ? editingSnapshot.videos
+        : [];
+
+      const optimisticFiles = filesToUpload.map((f, idx) => ({
+        id: `temp_f_${Date.now()}_${idx}`,
+        lesson_id: lessonId,
+        file_name: f.name,
+        file_path: URL.createObjectURL(f),
+      }));
+
+      const optimisticVideos = hasVideoToUpload
+        ? [
+            {
+              id: `temp_v_${Date.now()}`,
+              lesson_id: lessonId,
+              title: autoYtTitle,
+              video_url:
+                ytToUpload.url.trim() || URL.createObjectURL(ytToUpload.file),
+            },
+          ]
+        : [];
+
+      const optimisticUpdated = {
+        ...editingSnapshot,
+        ...payload,
+        course: targetCourse || editingSnapshot.course,
+        files: [...existingFiles, ...optimisticFiles],
+        videos: [...existingVideos, ...optimisticVideos],
+      };
+
+      setLessons((prev) => {
+        const updated = prev.map((l) =>
+          String(l.id) === String(lessonId) ? optimisticUpdated : l
+        );
+        LESSONS_MEM_CACHE.lessons = updated;
+        LESSONS_MEM_CACHE.lastSyncedAt = Date.now();
+        safeSaveLessonsCache(currentTeacherId, updated);
+        return updated;
+      });
+      setExpandedLesson(lessonId);
+
+      pendingBgSyncRef.current += 1;
+      try {
+        const res = await api.put(`/teacher/lessons/${lessonId}`, payload);
+        const serverData = res.data?.lesson || res.data?.data;
+
+        if (serverData && typeof serverData === 'object') {
+          setLessons((prev) => {
+            const synced = prev.map((l) => {
+              if (String(l.id) !== String(lessonId)) return l;
+              const keepTempFiles = (l.files || []).filter((f) => isTempId(f.id));
+              const keepTempVideos = (l.videos || []).filter((v) => isTempId(v.id));
+              const baseFiles = Array.isArray(serverData.files)
+                ? serverData.files
+                : existingFiles;
+              const baseVideos = Array.isArray(serverData.videos)
+                ? serverData.videos
+                : existingVideos;
+              return {
+                ...l,
+                ...serverData,
+                course: serverData.course || targetCourse || l.course,
+                files: [...baseFiles, ...keepTempFiles],
+                videos: [...baseVideos, ...keepTempVideos],
+              };
+            });
+            LESSONS_MEM_CACHE.lessons = synced;
+            LESSONS_MEM_CACHE.lastSyncedAt = Date.now();
+            safeSaveLessonsCache(currentTeacherId, synced);
+            return synced;
+          });
+        }
+
+        const uploadTasks = buildUploadTasks(lessonId);
+        if (uploadTasks.length > 0) {
+          await Promise.all(uploadTasks);
+          await fetchLessons();
+        }
+
+        clearStudentLessonCaches();
 
         pushLocalNotification({
           titleKm: 'បានកែប្រែមេរៀន',
@@ -1106,143 +1277,168 @@ export default function ManageLessons() {
           category: 'lesson',
           link: '/lessons',
         });
-      } else {
-        const response = await api.post('/teacher/lessons', payload);
-        savedLesson = response.data?.lesson || response.data?.data || {
-          id: response.data?.id || Date.now(),
-          ...payload,
-          course: targetCourse,
-          files: [],
-          videos: [],
+      } catch (error) {
+        console.error('Update lesson error:', error);
+        setLessons((prev) => {
+          const rolledBack = prev.map((l) =>
+            String(l.id) === String(lessonId) ? editingSnapshot : l
+          );
+          LESSONS_MEM_CACHE.lessons = rolledBack;
+          safeSaveLessonsCache(currentTeacherId, rolledBack);
+          return rolledBack;
+        });
+
+        const errMsg =
+          error.response?.data?.message ||
+          t(
+            'មិនអាចកែប្រែមេរៀនបានទេ សូមព្យាយាមម្ដងទៀត!',
+            'Could not update lesson, please try again!'
+          );
+        setEditingLesson(editingSnapshot);
+        setFormData(formSnapshot);
+        setSelectedFiles(filesToUpload);
+        setYoutubeVideo(ytToUpload);
+        setFormError(String(errMsg));
+        setShowAddModal(true);
+      } finally {
+        pendingBgSyncRef.current = Math.max(0, pendingBgSyncRef.current - 1);
+      }
+      return;
+    }
+
+    // ------------------------------------------------------------------
+    // ករណីទី ២៖ បង្កើតមេរៀនថ្មី (0ms Instant Create)
+    // ------------------------------------------------------------------
+    const tempLessonId = `temp_lsn_${Date.now()}`;
+    const optimisticFiles = filesToUpload.map((f, idx) => ({
+      id: `temp_f_${Date.now()}_${idx}`,
+      lesson_id: tempLessonId,
+      file_name: f.name,
+      file_path: URL.createObjectURL(f),
+    }));
+
+    const optimisticVideos = hasVideoToUpload
+      ? [
+          {
+            id: `temp_v_${Date.now()}`,
+            lesson_id: tempLessonId,
+            title: autoYtTitle,
+            video_url:
+              ytToUpload.url.trim() || URL.createObjectURL(ytToUpload.file),
+          },
+        ]
+      : [];
+
+    const optimisticNewLesson = {
+      id: tempLessonId,
+      ...payload,
+      course: targetCourse,
+      files: optimisticFiles,
+      videos: optimisticVideos,
+    };
+
+    setLessons((prev) => {
+      const updated = [...prev, optimisticNewLesson];
+      LESSONS_MEM_CACHE.lessons = updated;
+      LESSONS_MEM_CACHE.lastSyncedAt = Date.now();
+      return updated;
+    });
+    setExpandedLesson(tempLessonId);
+
+    pendingBgSyncRef.current += 1;
+    try {
+      const response = await api.post('/teacher/lessons', payload);
+      const serverLesson =
+        response.data?.lesson || response.data?.data || response.data;
+      const realLessonId = serverLesson?.id;
+
+      if (realLessonId) {
+        const syncedLesson = {
+          ...optimisticNewLesson,
+          ...(serverLesson && typeof serverLesson === 'object'
+            ? serverLesson
+            : {}),
+          id: realLessonId,
+          course: serverLesson?.course || targetCourse,
+          files: [
+            ...(Array.isArray(serverLesson?.files) ? serverLesson.files : []),
+            ...optimisticFiles,
+          ],
+          videos: [
+            ...(Array.isArray(serverLesson?.videos) ? serverLesson.videos : []),
+            ...optimisticVideos,
+          ],
         };
 
-        pushLocalNotification({
-          titleKm: 'បានបន្ថែមមេរៀនថ្មី',
-          titleEn: 'New Lesson Added',
-          descKm: `បានបង្កើតមេរៀនថ្មីទី ${payload.lesson_order}: «${payload.title}» សម្រាប់មុខវិជ្ជា «${courseName || '—'}»។`,
-          descEn: `Created new lesson ${payload.lesson_order}: "${payload.title}" for "${courseName || '—'}".`,
-          category: 'lesson',
-          link: '/lessons',
-        });
-      }
-
-      const currentLessonId = savedLesson?.id;
-
-      // ✅ បង្កើតបញ្ជីឯកសារ និងវីដេអូបណ្ដោះអាសន្នដើម្បីបង្ហាញលើអេក្រង់ភ្លាមៗក្នុង 0ms
-      const optimisticFiles = filesToUpload.map((f, idx) => ({
-        id: `temp_f_${Date.now()}_${idx}`,
-        lesson_id: currentLessonId,
-        file_name: f.name,
-        file_path: URL.createObjectURL(f),
-      }));
-
-      // ✅ បើគ្រូមិនបានវាយចំណងជើងវីដេអូទេ យកឈ្មោះមេរៀនមកប្រើជាចំណងជើងវីដេអូជំនួសស្វ័យប្រវត្តិ
-      const autoYtTitle = ytToUpload.title.trim() || ytToUpload.file?.name || payload.title || 'Video Link';
-
-      const optimisticVideos = (ytToUpload.url.trim() || ytToUpload.file)
-        ? [
-            {
-              id: `temp_v_${Date.now()}`,
-              lesson_id: currentLessonId,
-              title: autoYtTitle,
-              video_url: ytToUpload.url.trim() || URL.createObjectURL(ytToUpload.file),
-            },
-          ]
-        : [];
-
-      if (currentLessonId) {
         setLessons((prev) => {
-          const exists = prev.some((l) => String(l.id) === String(currentLessonId));
-          const mergedLesson = {
-            ...savedLesson,
-            course: savedLesson.course || targetCourse,
-            files: [...(savedLesson.files || []), ...optimisticFiles],
-            videos: [...(savedLesson.videos || []), ...optimisticVideos],
-          };
-          const updated = exists
-            ? prev.map((l) =>
-                String(l.id) === String(currentLessonId) ? mergedLesson : l
-              )
-            : [...prev, mergedLesson];
+          const updated = prev.map((l) =>
+            l.id === tempLessonId ? syncedLesson : l
+          );
           LESSONS_MEM_CACHE.lessons = updated;
+          LESSONS_MEM_CACHE.lastSyncedAt = Date.now();
           safeSaveLessonsCache(currentTeacherId, updated);
           return updated;
         });
-        setExpandedLesson(currentLessonId);
+        setExpandedLesson((prev) =>
+          prev === tempLessonId ? realLessonId : prev
+        );
+
+        const uploadTasks = buildUploadTasks(realLessonId);
+        if (uploadTasks.length > 0) {
+          await Promise.all(uploadTasks);
+          await fetchLessons();
+        }
       }
 
       clearStudentLessonCaches();
 
-      // ✅ បិទផ្ទាំង Modal ភ្លាមៗដោយមិនឱ្យគ្រូរង់ចាំការបង្ហោះហ្វាល់យូរ
-      setShowAddModal(false);
-      setSelectedFiles([]);
-      setYoutubeVideo({ title: '', url: '', file: null });
-      setIsSubmitting(false);
-
-      // ✅ បង្ហោះឯកសារ និងវីដេអូទាំងអស់ព្រមគ្នា (Parallel) នៅផ្ទៃខាងក្រោយ
-      const uploadTasks = [];
-
-      if (filesToUpload.length > 0 && currentLessonId) {
-        filesToUpload.forEach((file) => {
-          const filePayload = new FormData();
-          filePayload.append('lesson_id', currentLessonId);
-          filePayload.append('file', file);
-          uploadTasks.push(
-            api
-              .post('/teacher/lessons/file', filePayload, {
-                headers: { 'Content-Type': undefined },
-              })
-              .catch((err) => console.error('File upload failed', err))
-          );
-        });
-      }
-
-      if ((ytToUpload.url.trim() || ytToUpload.file) && currentLessonId) {
-        const videoPayload = new FormData();
-        videoPayload.append('lesson_id', currentLessonId);
-        videoPayload.append('title', autoYtTitle);
-        if (ytToUpload.url.trim()) {
-          videoPayload.append('video_url', ytToUpload.url.trim());
-        }
-        if (ytToUpload.file) {
-          videoPayload.append('video', ytToUpload.file);
-        }
-        uploadTasks.push(
-          api
-            .post('/teacher/lessons/video', videoPayload, {
-              headers: { 'Content-Type': undefined },
-            })
-            .catch((err) => console.error('Video upload failed', err))
-        );
-      }
-
-      if (uploadTasks.length > 0) {
-        await Promise.all(uploadTasks);
-        clearStudentLessonCaches();
-        fetchLessons();
-      }
+      pushLocalNotification({
+        titleKm: 'បានបន្ថែមមេរៀនថ្មី',
+        titleEn: 'New Lesson Added',
+        descKm: `បានបង្កើតមេរៀនថ្មីទី ${payload.lesson_order}: «${payload.title}» សម្រាប់មុខវិជ្ជា «${courseName || '—'}»។`,
+        descEn: `Created new lesson ${payload.lesson_order}: "${payload.title}" for "${courseName || '—'}".`,
+        category: 'lesson',
+        link: '/lessons',
+      });
     } catch (error) {
-      console.error('Submit error:', error);
+      console.error('Create lesson error:', error);
+      setLessons((prev) => {
+        const rolledBack = prev.filter((l) => l.id !== tempLessonId);
+        LESSONS_MEM_CACHE.lessons = rolledBack;
+        return rolledBack;
+      });
+      setExpandedLesson((prev) => (prev === tempLessonId ? null : prev));
+
       const errMsg =
         error.response?.data?.message ||
-        t('មិនអាចរក្សាទុកមេរៀនបានទេ សូមព្យាយាមម្ដងទៀត!', 'Could not save lesson, please try again!');
+        t(
+          'មិនអាចរក្សាទុកមេរៀនបានទេ សូមព្យាយាមម្ដងទៀត!',
+          'Could not save lesson, please try again!'
+        );
+      setEditingLesson(null);
+      setFormData(formSnapshot);
+      setSelectedFiles(filesToUpload);
+      setYoutubeVideo(ytToUpload);
       setFormError(String(errMsg));
-      setIsSubmitting(false);
+      setShowAddModal(true);
+    } finally {
+      pendingBgSyncRef.current = Math.max(0, pendingBgSyncRef.current - 1);
     }
   };
 
   const handleDeleteClick = (lesson) => {
+    if (!lesson || isTempId(lesson.id)) return;
     setSelectedLesson(lesson);
     setShowDeleteModal(true);
   };
 
-  // ✅ Optimistic Delete Lesson + បញ្ជូនសារទៅកាន់កណ្ដឹង
+  // ✅ Optimistic Delete Lesson (0ms + Rollback ដោយមិនហៅ fetchLessons ជាន់គ្នា)
   const confirmDelete = async () => {
-    if (!selectedLesson) return;
+    if (!selectedLesson || isTempId(selectedLesson.id)) return;
 
-    const deletedId = selectedLesson.id;
-    const deletedTitle = selectedLesson.title;
-    const previousLessons = [...lessons];
+    const targetLesson = selectedLesson;
+    const deletedId = targetLesson.id;
+    const deletedTitle = targetLesson.title;
 
     setShowDeleteModal(false);
     setSelectedLesson(null);
@@ -1250,14 +1446,15 @@ export default function ManageLessons() {
     setLessons((prev) => {
       const updated = prev.filter((l) => String(l.id) !== String(deletedId));
       LESSONS_MEM_CACHE.lessons = updated;
+      LESSONS_MEM_CACHE.lastSyncedAt = Date.now();
       safeSaveLessonsCache(currentTeacherId, updated);
       return updated;
     });
 
+    pendingBgSyncRef.current += 1;
     try {
       await api.delete(`/teacher/lessons/${deletedId}`);
       clearStudentLessonCaches();
-      await fetchLessons();
 
       pushLocalNotification({
         titleKm: 'បានលុបមេរៀន',
@@ -1268,15 +1465,22 @@ export default function ManageLessons() {
         link: '/lessons',
       });
     } catch (error) {
-      setLessons(previousLessons);
-      LESSONS_MEM_CACHE.lessons = previousLessons;
-      safeSaveLessonsCache(currentTeacherId, previousLessons);
+      setLessons((prev) => {
+        if (prev.some((l) => String(l.id) === String(deletedId))) return prev;
+        const restored = [...prev, targetLesson];
+        LESSONS_MEM_CACHE.lessons = restored;
+        safeSaveLessonsCache(currentTeacherId, restored);
+        return restored;
+      });
       console.error('Cannot delete lesson:', error);
+    } finally {
+      pendingBgSyncRef.current = Math.max(0, pendingBgSyncRef.current - 1);
     }
   };
 
   // ✅ Upload File ក្នុងកាតមេរៀន៖ បង្ហាញឯកសារភ្លាមៗក្នុង 0 វិនាទី (Optimistic UI)
   const handleUploadFile = async (lessonId, e) => {
+    if (isTempId(lessonId)) { e.target.value = ''; return; }
     const file = e.target.files?.[0];
     if (!file) return;
     e.target.value = '';
@@ -1365,6 +1569,7 @@ export default function ManageLessons() {
 
   // ✅ Upload Video៖ បង្ហាញភ្លាមៗក្នុង 0ms (អនុញ្ញាតឱ្យផ្ទុកឡើងដោយមិនបាច់វាយចំណងជើង វាយកឈ្មោះហ្វាល់ស្វ័យប្រវត្តិ)
   const handleUploadVideo = async (lessonId, e) => {
+    if (isTempId(lessonId)) { e.target.value = ''; return; }
     const file = e.target.files?.[0];
     if (!file) return;
     e.target.value = '';
@@ -1447,6 +1652,7 @@ export default function ManageLessons() {
 
   // ✅ Add Video URL៖ បង្ហាញភ្លាមៗក្នុង 0ms (បើមិនវាយចំណងជើង វានឹងយកឈ្មោះមេរៀនជំនួស)
   const handleAddVideoUrl = async (lessonId) => {
+    if (isTempId(lessonId)) return;
     if (!videoUrlInput.trim()) return;
 
     setMediaErrorMsg('');
@@ -1530,7 +1736,7 @@ export default function ManageLessons() {
 
   // ✅ ២. អនុគមន៍បើកផ្ទាំងបញ្ជាក់ការលុបឯកសារមេរៀន
   const handleDeleteFileClick = (file) => {
-    if (!file) return;
+    if (!file || isTempId(file.id)) return;
     setDeleteMediaTarget({
       type: 'file',
       id: file.id,
@@ -1540,7 +1746,7 @@ export default function ManageLessons() {
 
   // ✅ ៣. អនុគមន៍បើកផ្ទាំងបញ្ជាក់ការលុបវីដេអូមេរៀន
   const handleDeleteVideoClick = (video) => {
-    if (!video) return;
+    if (!video || isTempId(video.id)) return;
     setDeleteMediaTarget({
       type: 'video',
       id: video.id,
@@ -1549,8 +1755,8 @@ export default function ManageLessons() {
   };
 
   // ✅ ៤. អនុគមន៍លុបឯកសារ និងវីដេអូចេញពី Database ពិតប្រាកដ ១០០%
-  const confirmDeleteMedia = async () => {
-    if (!deleteMediaTarget) return;
+ const confirmDeleteMedia = async () => {
+    if (!deleteMediaTarget || isTempId(deleteMediaTarget.id)) return;
 
     const { type, id } = deleteMediaTarget;
     const previousLessons = [...lessons];
@@ -1566,10 +1772,12 @@ export default function ManageLessons() {
             : [],
         }));
         LESSONS_MEM_CACHE.lessons = updated;
+        LESSONS_MEM_CACHE.lastSyncedAt = Date.now();
         safeSaveLessonsCache(currentTeacherId, updated);
         return updated;
       });
 
+      pendingBgSyncRef.current += 1;
       try {
         try {
           await api.delete(`/teacher/lessons/files/${id}`);
@@ -1582,7 +1790,6 @@ export default function ManageLessons() {
         }
 
         clearStudentLessonCaches();
-        await fetchLessons();
 
         pushLocalNotification({
           titleKm: 'បានលុបឯកសារមេរៀន',
@@ -1597,6 +1804,8 @@ export default function ManageLessons() {
         LESSONS_MEM_CACHE.lessons = previousLessons;
         safeSaveLessonsCache(currentTeacherId, previousLessons);
         console.error('Cannot delete file:', error);
+      } finally {
+        pendingBgSyncRef.current = Math.max(0, pendingBgSyncRef.current - 1);
       }
     } else if (type === 'video') {
       setLessons((prev) => {
@@ -1607,10 +1816,12 @@ export default function ManageLessons() {
             : [],
         }));
         LESSONS_MEM_CACHE.lessons = updated;
+        LESSONS_MEM_CACHE.lastSyncedAt = Date.now();
         safeSaveLessonsCache(currentTeacherId, updated);
         return updated;
       });
 
+      pendingBgSyncRef.current += 1;
       try {
         try {
           await api.delete(`/teacher/lessons/videos/${id}`);
@@ -1623,7 +1834,6 @@ export default function ManageLessons() {
         }
 
         clearStudentLessonCaches();
-        await fetchLessons();
 
         pushLocalNotification({
           titleKm: 'បានលុបវីដេអូមេរៀន',
@@ -1638,6 +1848,8 @@ export default function ManageLessons() {
         LESSONS_MEM_CACHE.lessons = previousLessons;
         safeSaveLessonsCache(currentTeacherId, previousLessons);
         console.error('Cannot delete video:', error);
+      } finally {
+        pendingBgSyncRef.current = Math.max(0, pendingBgSyncRef.current - 1);
       }
     }
   };
@@ -2732,7 +2944,10 @@ export default function ManageLessons() {
                       </button>
                       <button
                         type="button"
-                        onClick={() => setVideoInputMode('url')}
+                        onClick={() => {
+                          setVideoInputMode('url');
+                          setYoutubeVideo((prev) => ({ ...prev, file: null }));
+                        }}
                         className={`flex-1 sm:flex-initial px-4 py-2 text-xs font-bold rounded-lg transition-all cursor-pointer ${
                           videoInputMode === 'url'
                             ? 'bg-purple-600 text-white shadow-md'
