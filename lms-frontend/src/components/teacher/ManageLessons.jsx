@@ -201,6 +201,9 @@ const detectStudentYearNum = (student) => {
     student.academic_year ??
     student.student?.batch_year ??
     student.student?.year ??
+    student.student?.academic_year ??
+    student.student_profile?.batch_year ??
+    student.student_profile?.year ??
     ''
   )
     .toString()
@@ -217,7 +220,12 @@ const detectStudentYearNum = (student) => {
   if (rawBatch === '2' || rawBatch === '២') return '2';
   if (rawBatch === '1' || rawBatch === '១') return '1';
 
-  const rawCode = (student.student_code ?? student.student?.student_code ?? '')
+  const rawCode = (
+    student.student_code ??
+    student.student?.student_code ??
+    student.student_profile?.student_code ??
+    ''
+  )
     .toString()
     .toLowerCase();
   if (/\by4\b|-y4-/.test(rawCode)) return '4';
@@ -246,6 +254,12 @@ const extractStudentCourseIds = (student) => {
       if (cid != null && typeof cid !== 'object') ids.add(String(cid));
     });
   }
+  if (Array.isArray(student.enrolled_courses)) {
+    student.enrolled_courses.forEach((c) => {
+      const cid = c?.id ?? c?.course_id ?? c?.pivot?.course_id ?? c;
+      if (cid != null && typeof cid !== 'object') ids.add(String(cid));
+    });
+  }
   if (Array.isArray(student.enrollments)) {
     student.enrollments.forEach((e) => {
       const cid = e?.course_id ?? e?.course?.id ?? e;
@@ -255,7 +269,7 @@ const extractStudentCourseIds = (student) => {
   return Array.from(ids);
 };
 
-// ✅ អនុគមន៍ត្រួតពិនិត្យយ៉ាងជាក់លាក់ថាតើសិស្សម្នាក់ពិតជាបានចុះឈ្មោះក្នុងមុខវិជ្ជា (courseId) មែនឬអត់
+// ✅ អនុគមន៍ត្រួតពិនិត្យយ៉ាងជាក់លាក់ថាតើសិស្សម្នាក់ពិតជាបានចុះឈ្មោះក្នុងមុខវិជ្ជា (courseId) មែនឬអត់ (គាំទ្រទាំង id និង user_id)
 const isStudentEnrolledInCourse = (student, courseId, courseMap) => {
   if (!student || !courseId) return false;
   const cid = String(courseId);
@@ -266,11 +280,29 @@ const isStudentEnrolledInCourse = (student, courseId, courseMap) => {
   }
 
   const mappedIds = courseMap?.[cid];
-  if (Array.isArray(mappedIds)) {
-    return (
-      mappedIds.includes(Number(student.id)) ||
-      mappedIds.includes(String(student.id))
+  if (Array.isArray(mappedIds) && mappedIds.length > 0) {
+    const candidateStudentIds = [
+      student.id,
+      student.user_id,
+      student.student_id,
+      student.student?.id,
+      student.student?.user_id,
+      student.student_profile?.id,
+      student.student_profile?.user_id,
+      student.user?.id,
+    ]
+      .filter((v) => v !== undefined && v !== null && v !== '')
+      .map((v) => String(v));
+
+    const mappedStrSet = new Set(
+      mappedIds.map((item) =>
+        typeof item === 'object' && item !== null
+          ? String(item.student_id ?? item.user_id ?? item.id ?? '')
+          : String(item)
+      )
     );
+
+    return candidateStudentIds.some((sid) => mappedStrSet.has(sid));
   }
 
   return false;
@@ -749,7 +781,7 @@ export default function ManageLessons() {
   // ============================================================================
   // 📌 ផ្នែកទី៣៖ ការគណនាឆ្នាំសិក្សារបស់មុខវិជ្ជានីមួយៗ និងកាតឆ្នាំទាំង ៥ (កំណត់ឆ្នាំតែមួយគត់)
   // ============================================================================
-  const enrichedCourses = useMemo(() => {
+ const enrichedCourses = useMemo(() => {
     const courseById = new Map();
 
     // ១. បញ្ចូលមុខវិជ្ជាពី state courses
@@ -761,7 +793,7 @@ export default function ManageLessons() {
       });
     }
 
-    // ២. Fallback៖ បើ API /teacher/courses គាំង ឬមិនទាន់មកដល់ ស្រង់យកមុខវិជ្ជាចេញពី lesson.course ផ្ទាល់តែម្ដង!
+    // ២. Fallback៖ ស្រង់យកមុខវិជ្ជាចេញពី lesson.course បើមាន
     if (Array.isArray(lessons)) {
       lessons.forEach((lsn) => {
         if (lsn?.course && lsn.course.id != null) {
@@ -787,42 +819,64 @@ export default function ManageLessons() {
         }
       });
 
-      // ✅ ទី១៖ ទាញយកឆ្នាំសិក្សាពីឈ្មោះ ឬកូដមុខវិជ្ជាមុនគេ (ឧទាហរណ៍៖ បើឈ្មោះមាន "Y1" ឬ "ឆ្នាំទី១")
-      let primaryYear = detectStudentYearNum({
-        batch_year: `${course.course_name || ''} ${course.course_code || ''} ${course.description || ''} ${course.year || ''}`,
-      });
-
-      // ✅ ទី២៖ បើមុខវិជ្ជាគ្មានបញ្ជាក់ឆ្នាំទេ យកឆ្នាំដែលមានសិស្សចុះឈ្មោះរៀនច្រើនជាងគេបំផុត
-      if (!primaryYear) {
-        const sortedYears = Object.keys(yearFreq);
-        if (sortedYears.length > 0) {
-          primaryYear = sortedYears.reduce((a, b) =>
-            yearFreq[a] >= yearFreq[b] ? a : b
-          );
-        } else {
-          primaryYear = '1'; // Default ឆ្នាំទី១ បើមិនទាន់មានសិស្ស
+      // ✅ Fallback៖ បើ course មាន students ឬ enrollments ភ្ជាប់មកស្រាប់ពី API
+      if (Object.keys(yearFreq).length === 0) {
+        if (Array.isArray(course.students)) {
+          course.students.forEach((s) => {
+            const y = detectStudentYearNum(s);
+            if (y) yearFreq[y] = (yearFreq[y] || 0) + 1;
+          });
         }
+        if (Array.isArray(course.enrollments)) {
+          course.enrollments.forEach((enr) => {
+            const stu = enr?.student || enr?.user || enr;
+            const y = detectStudentYearNum(stu);
+            if (y) yearFreq[y] = (yearFreq[y] || 0) + 1;
+          });
+        }
+      }
+
+      const enrolledYears = Object.keys(yearFreq).sort();
+
+      // ✅ ទី១៖ ដាក់អាទិភាពលើឆ្នាំសិក្សារបស់សិស្សដែលបានចុះឈ្មោះរៀនពិតប្រាកដមុនគេ
+      let primaryYear = null;
+      if (enrolledYears.length > 0) {
+        primaryYear = enrolledYears.reduce((a, b) =>
+          yearFreq[a] >= yearFreq[b] ? a : b
+        );
+      }
+
+      // ✅ ទី២៖ បើមិនទាន់មានសិស្សចុះឈ្មោះទេ ទើបឆែកលេខឆ្នាំពីឈ្មោះ ឬកូដមុខវិជ្ជា (មិនបង្ខំដាក់ឆ្នាំទី១ ទេ)
+      if (!primaryYear) {
+        primaryYear = detectStudentYearNum({
+          batch_year: `${course.year || ''} ${course.course_code || ''} ${course.course_name || ''}`,
+        });
       }
 
       return {
         ...course,
         enrolledCount: enrolledList.length,
-        primaryYear: String(primaryYear),
+        enrolledYears,
+        primaryYear: primaryYear ? String(primaryYear) : null,
       };
     });
   }, [courses, lessons, allStudents, courseMap]);
 
-  // ✅ អនុគមន៍ទាញយកមុខវិជ្ជាសម្រាប់ឆ្នាំណាមួយជាក់លាក់
+  // ✅ ទាញយកតែមុខវិជ្ជាដែលត្រូវនឹងឆ្នាំនោះពិតប្រាកដ (មិនបង្ហាញមុខវិជ្ជាឆ្នាំផ្សេងទេ)
   const getCoursesForYearKey = useCallback(
     (yearKey) => {
       if (!yearKey || yearKey === 'all') return enrichedCourses;
       const targetYear = String(yearKey);
 
-      const matched = enrichedCourses.filter((course) => {
+      return enrichedCourses.filter((course) => {
+        if (
+          Array.isArray(course.enrolledYears) &&
+          course.enrolledYears.length > 0
+        ) {
+          return course.enrolledYears.includes(targetYear);
+        }
         return course.primaryYear === targetYear;
       });
-
-      return matched.length > 0 ? matched : enrichedCourses;
     },
     [enrichedCourses]
   );
@@ -837,18 +891,28 @@ export default function ManageLessons() {
   const modalAvailableCourses = useMemo(() => {
     if (selectedYear !== 'all' && selectedYear !== '') {
       const yearCourses = getCoursesForYearKey(selectedYear);
+      // បើឆ្នាំនេះគ្មានមុខវិជ្ជាទេ បង្ហាញតែមុខវិជ្ជាដែលមិនទាន់មានសិស្ស/មិនទាន់កំណត់ឆ្នាំប៉ុណ្ណោះ (មិនបង្ហាញមុខវិជ្ជាឆ្នាំផ្សេងទេ)
+      const baseList =
+        yearCourses.length > 0
+          ? yearCourses
+          : enrichedCourses.filter(
+              (c) =>
+                !c.primaryYear &&
+                (!Array.isArray(c.enrolledYears) || c.enrolledYears.length === 0)
+            );
+
       if (editingLesson && editingLesson.course_id) {
-        const exists = yearCourses.some(
+        const exists = baseList.some(
           (c) => String(c.id) === String(editingLesson.course_id)
         );
         if (!exists) {
           const currentCourseObj = enrichedCourses.find(
             (c) => String(c.id) === String(editingLesson.course_id)
           );
-          if (currentCourseObj) return [currentCourseObj, ...yearCourses];
+          if (currentCourseObj) return [currentCourseObj, ...baseList];
         }
       }
-      return yearCourses;
+      return baseList;
     }
 
     if (editingLesson && editingLesson.course_id) {
@@ -863,7 +927,7 @@ export default function ManageLessons() {
     return enrichedCourses;
   }, [selectedYear, editingLesson, enrichedCourses, getCoursesForYearKey]);
 
-  // គណនាមេរៀនសរុប និងតាមឆ្នាំសិក្សា (ឆ្នាំទី១ ដល់ ឆ្នាំទី៤) សម្រាប់កាតទាំង ៥ ដោយមិនឱ្យស្ទួន និងមិនឱ្យបាត់មេរៀន
+  // គណនាមេរៀនសរុប និងតាមឆ្នាំសិក្សា (ឆ្នាំទី១ ដល់ ឆ្នាំទី៤) ឱ្យចំឆ្នាំពិតរបស់មុខវិជ្ជា
   const lessonYearCounts = useMemo(() => {
     const counts = { all: 0, '1': 0, '2': 0, '3': 0, '4': 0 };
     if (!Array.isArray(lessons)) return counts;
@@ -873,17 +937,24 @@ export default function ManageLessons() {
       const matchedCourse = enrichedCourses.find(
         (c) => String(c.id) === String(lsn.course_id)
       );
-      const py = matchedCourse?.primaryYear
-        ? String(matchedCourse.primaryYear)
-        : detectStudentYearNum({
-            batch_year: `${lsn.course?.course_name || ''} ${lsn.course?.course_code || ''} ${lsn.title || ''}`,
-          }) || '1';
+      const yearsToCount =
+        Array.isArray(matchedCourse?.enrolledYears) &&
+        matchedCourse.enrolledYears.length > 0
+          ? matchedCourse.enrolledYears
+          : matchedCourse?.primaryYear
+          ? [String(matchedCourse.primaryYear)]
+          : (() => {
+              const fallbackY = detectStudentYearNum({
+                batch_year: `${lsn.course?.year || ''} ${lsn.course?.course_code || ''} ${lsn.course?.course_name || ''}`,
+              });
+              return fallbackY ? [fallbackY] : [];
+            })();
 
-      if (counts[py] !== undefined) {
-        counts[py] += 1;
-      } else {
-        counts['1'] += 1;
-      }
+      yearsToCount.forEach((y) => {
+        if (counts[y] !== undefined) {
+          counts[y] += 1;
+        }
+      });
     });
     return counts;
   }, [lessons, enrichedCourses]);
@@ -1867,15 +1938,22 @@ export default function ManageLessons() {
           (c) => String(c.id) === String(lesson.course_id)
         );
 
-        // ១. ច្រោះតាមកាតឆ្នាំសិក្សា (ឆ្នាំទី១ ដល់ ឆ្នាំទី៤) ដោយផ្អែកលើ Primary Year តែមួយគត់
+       // ១. ច្រោះតាមកាតឆ្នាំសិក្សា (ឆ្នាំទី១ ដល់ ឆ្នាំទី៤) ឱ្យចំឆ្នាំពិតរបស់មុខវិជ្ជា
         if (selectedYear !== 'all') {
-          const lessonPrimaryYear = matchedCourse?.primaryYear
-            ? String(matchedCourse.primaryYear)
-            : detectStudentYearNum({
-                batch_year: `${lesson.course?.course_name || ''} ${lesson.course?.course_code || ''} ${lesson.title || ''}`,
-              }) || '1';
+          const courseYears =
+            Array.isArray(matchedCourse?.enrolledYears) &&
+            matchedCourse.enrolledYears.length > 0
+              ? matchedCourse.enrolledYears
+              : matchedCourse?.primaryYear
+              ? [String(matchedCourse.primaryYear)]
+              : (() => {
+                  const fallbackY = detectStudentYearNum({
+                    batch_year: `${lesson.course?.year || ''} ${lesson.course?.course_code || ''} ${lesson.course?.course_name || ''}`,
+                  });
+                  return fallbackY ? [fallbackY] : [];
+                })();
 
-          if (String(lessonPrimaryYear) !== String(selectedYear)) {
+          if (!courseYears.includes(String(selectedYear))) {
             return false;
           }
         }
