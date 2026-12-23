@@ -432,10 +432,11 @@ class TeacherLessonController extends Controller
                     !str_starts_with($file->file_path, 'http') &&
                     !str_starts_with($file->file_path, 'data:')
                 ) {
-                    Storage::disk('public')->delete($file->file_path);
+                    $cleanPath = preg_replace('/^\/?storage\//', '', ltrim($file->file_path, '/'));
+                    Storage::disk('public')->delete($cleanPath);
                 }
-                $file->delete();
             }
+            DB::table('lesson_files')->where('lesson_id', $lesson->id)->delete();
 
             foreach ($lesson->videos as $video) {
                 if (
@@ -444,10 +445,11 @@ class TeacherLessonController extends Controller
                     !str_starts_with($video->video_url, '//') &&
                     !str_starts_with($video->video_url, 'data:')
                 ) {
-                    Storage::disk('public')->delete($video->video_url);
+                    $cleanPath = preg_replace('/^\/?storage\//', '', ltrim($video->video_url, '/'));
+                    Storage::disk('public')->delete($cleanPath);
                 }
-                $video->delete();
             }
+            DB::table('videos')->where('lesson_id', $lesson->id)->delete();
 
             $lessonTitle = $lesson->title;
             $lesson->delete();
@@ -491,7 +493,7 @@ class TeacherLessonController extends Controller
             $mimeType = $file->getMimeType() ?: 'application/octet-stream';
 
             // ១. រក្សាទុកចូល Storage Disk ជាមុន
-            $fileName = time() . '_' . $originalName;
+            $fileName = time() . '_' . uniqid() . '_' . $originalName;
             $filePath = 'lesson_files/' . $fileName;
             $realPath = $file->getRealPath() ?: $file->getPathname();
             $rawBytes = ($realPath && file_exists($realPath)) ? file_get_contents($realPath) : null;
@@ -643,7 +645,7 @@ class TeacherLessonController extends Controller
 
             if ($request->hasFile('video')) {
                 $video = $request->file('video');
-                $fileName = time() . '_' . $video->getClientOriginalName();
+                $fileName = time() . '_' . uniqid() . '_' . $video->getClientOriginalName();
                 $videoPath = $video->storeAs('lesson_videos', $fileName, 'public');
             } elseif (!empty($validated['video_url'])) {
                 $videoPath = trim($validated['video_url']);
