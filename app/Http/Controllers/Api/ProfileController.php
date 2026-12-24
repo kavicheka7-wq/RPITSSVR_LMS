@@ -105,15 +105,17 @@ class ProfileController extends Controller
                 return null;
             }
 
-            // លុបរូបចាស់ចេញពី R2 បើមាន
+           // ✅ លុបរូបចាស់ចេញពី R2 នៅផ្ទៃខាងក្រោយ ក្រោយផ្ញើ Response រួច (មិនឱ្យយឺត API)
             if ($oldImageUrl && str_starts_with($oldImageUrl, $publicUrl . '/')) {
                 $oldPath = ltrim(substr($oldImageUrl, strlen($publicUrl)), '/');
                 if ($oldPath) {
-                    try {
-                        Storage::disk('r2')->delete($oldPath);
-                    } catch (\Throwable $e) {
-                        Log::warning('R2 delete old avatar failed: ' . $e->getMessage());
-                    }
+                    app()->terminating(function () use ($oldPath) {
+                        try {
+                            Storage::disk('r2')->delete($oldPath);
+                        } catch (\Throwable $e) {
+                            Log::warning('R2 delete old avatar failed: ' . $e->getMessage());
+                        }
+                    });
                 }
             }
 
@@ -192,6 +194,10 @@ class ProfileController extends Controller
                 }
             });
 
+            Cache::forget('lms_auth_user_payload_' . $user->id);
+            Cache::forget("teacher_dashboard_v2_{$user->id}");
+            Cache::forget('admin_overview_report');
+
             return response()->json([
                 'success' => true,
                 'message' => 'បានផ្លាស់ប្ដូររូបភាពដោយជោគជ័យ',
@@ -232,13 +238,13 @@ class ProfileController extends Controller
 
         $validated = $request->validate([
             'first_name' => 'required|string|max:100',
-            'last_name' => 'required|string|max:100',
+            'last_name' => 'nullable|string|max:100',
             'email' => $emailRules,
             'phone' => 'nullable|string|max:20',
         ]);
 
         $cleanFirst = trim($validated['first_name']);
-        $cleanLast = trim($validated['last_name']);
+        $cleanLast = trim((string) ($validated['last_name'] ?? ''));
         $cleanEmail = strtolower(trim($validated['email']));
         $cleanPhone = isset($validated['phone']) ? trim($validated['phone']) : null;
 
@@ -268,6 +274,8 @@ class ProfileController extends Controller
 
         Cache::forget('admin_dashboard_stats');
         Cache::forget('admin_overview_report');
+        Cache::forget('lms_auth_user_payload_' . $user->id);
+        Cache::forget("teacher_dashboard_v2_{$user->id}");
 
         $user->load('role:id,role_name');
         if ($teacher) {

@@ -77,56 +77,57 @@ const readCachedTeacherSync = () => {
   }
 };
 
-// ✅ បង្រួមរូបភាពកម្រិតច្បាស់ HD (600px WebP) សម្រាប់ Cloudflare R2
-const compressImageToBase64 = (file, maxDimension = 600, quality = 0.9) =>
+// ✅ បង្រួមរូបភាពល្បឿនលឿន (320px WebP, ~15-25KB) ដោយប្រើ ObjectURL ជំនួស FileReader
+const compressImageToBase64 = (file, maxDimension = 320, quality = 0.82) =>
   new Promise((resolve, reject) => {
-    const reader = new FileReader();
-    reader.onload = (event) => {
-      const img = new Image();
-      img.onload = () => {
-        try {
-          let width = img.width || maxDimension;
-          let height = img.height || maxDimension;
+    const objectUrl = URL.createObjectURL(file);
+    const img = new Image();
+    img.onload = () => {
+      try {
+        let width = img.width || maxDimension;
+        let height = img.height || maxDimension;
 
-          if (width > height) {
-            if (width > maxDimension) {
-              height = Math.round((height * maxDimension) / width);
-              width = maxDimension;
-            }
-          } else if (height > maxDimension) {
-            width = Math.round((width * maxDimension) / height);
-            height = maxDimension;
+        if (width > height) {
+          if (width > maxDimension) {
+            height = Math.round((height * maxDimension) / width);
+            width = maxDimension;
           }
-
-          const canvas = document.createElement('canvas');
-          canvas.width = width;
-          canvas.height = height;
-          const ctx = canvas.getContext('2d');
-          ctx.imageSmoothingEnabled = true;
-          ctx.imageSmoothingQuality = 'high';
-          ctx.drawImage(img, 0, 0, width, height);
-
-          const mime = 'image/webp';
-          const dataUrl = canvas.toDataURL(mime, quality);
-          canvas.toBlob(
-            (blob) => {
-              const compressedFile = blob
-                ? new File([blob], 'avatar.webp', { type: mime })
-                : file;
-              resolve({ dataUrl, compressedFile });
-            },
-            mime,
-            quality
-          );
-        } catch (err) {
-          reject(err);
+        } else if (height > maxDimension) {
+          width = Math.round((width * maxDimension) / height);
+          height = maxDimension;
         }
-      };
-      img.onerror = (err) => reject(err);
-      img.src = event.target.result;
+
+        const canvas = document.createElement('canvas');
+        canvas.width = width;
+        canvas.height = height;
+        const ctx = canvas.getContext('2d');
+        ctx.imageSmoothingEnabled = true;
+        ctx.imageSmoothingQuality = 'high';
+        ctx.drawImage(img, 0, 0, width, height);
+
+        const mime = 'image/webp';
+        const dataUrl = canvas.toDataURL(mime, quality);
+        canvas.toBlob(
+          (blob) => {
+            URL.revokeObjectURL(objectUrl);
+            const compressedFile = blob
+              ? new File([blob], 'avatar.webp', { type: mime })
+              : file;
+            resolve({ dataUrl, compressedFile });
+          },
+          mime,
+          quality
+        );
+      } catch (err) {
+        URL.revokeObjectURL(objectUrl);
+        reject(err);
+      }
     };
-    reader.onerror = (err) => reject(err);
-    reader.readAsDataURL(file);
+    img.onerror = (err) => {
+      URL.revokeObjectURL(objectUrl);
+      reject(err);
+    };
+    img.src = objectUrl;
   });
 
 const pushLocalNotification = (notif) => {
@@ -338,22 +339,22 @@ const Navbar = () => {
     setIsDarkMode((prev) => !prev);
   }, []);
 
-  const syncUserToStorage = useCallback((updatedUserObj, updatedTeacherObj) => {
+ const syncUserToStorage = useCallback((updatedUserObj, updatedTeacherObj) => {
     try {
       const str = JSON.stringify(updatedUserObj);
       localStorage.setItem('user', str);
       localStorage.setItem('auth_user', str);
+      if (sessionStorage.getItem('user')) sessionStorage.setItem('user', str);
+      if (sessionStorage.getItem('auth_user')) sessionStorage.setItem('auth_user', str);
 
-      if (updatedTeacherObj) {
-        localStorage.setItem('teacher', JSON.stringify(updatedTeacherObj));
-      } else if (updatedUserObj?.teacher) {
-        localStorage.setItem(
-          'teacher',
-          JSON.stringify(updatedUserObj.teacher)
-        );
+      const teacherToSave = updatedTeacherObj || updatedUserObj?.teacher;
+      if (teacherToSave) {
+        const tStr = JSON.stringify(teacherToSave);
+        localStorage.setItem('teacher', tStr);
+        if (sessionStorage.getItem('teacher')) sessionStorage.setItem('teacher', tStr);
       }
     } catch (e) {
-      console.warn('Failed to sync user to localStorage:', e);
+      console.warn('Failed to sync user to storage:', e);
     }
   }, []);
 
@@ -918,7 +919,7 @@ const Navbar = () => {
     }
   };
 
-  // ✅ មុខងារដាក់រូបភាពប្រវត្តិរូបដែលបានបង្រួមជា WebP (600px) + Rollback ពេលបរាជ័យ
+  // ✅ បង្ហាញរូបភាពភ្លាមៗក្នុង 0ms ដោយប្រើ ObjectURL + បង្រួមស្រាល (320px WebP) + Rollback ពេលបរាជ័យ
   const handleImageUpload = async (e) => {
     const file = e.target.files?.[0];
     if (!file || isUploadingAvatar) return;
@@ -937,19 +938,29 @@ const Navbar = () => {
     const previousTeacher = teacherData ? { ...teacherData } : null;
     const previousImg = profileData.profile_image;
 
+    // ✅ ១. បង្ហាញរូបភ្លាមៗក្នុង 0ms ដោយមិនបាច់រង់ចាំបង្រួម ឬរង់ចាំ Server
+    const instantBlobUrl = URL.createObjectURL(file);
+    setAvatarError(false);
+    setInstantAvatarPreview(instantBlobUrl);
+    setProfileData((prev) => ({
+      ...prev,
+      profile_image: instantBlobUrl,
+    }));
+
     try {
+      // ✅ ២. បង្រួមរូបមក 320px WebP (ស្រាល ~15-25KB លឿនខ្លាំង)
       const { dataUrl, compressedFile } = await compressImageToBase64(
         file,
-        600,
-        0.9
+        320,
+        0.82
       );
 
-      setAvatarError(false);
       setInstantAvatarPreview(dataUrl);
       setProfileData((prev) => ({
         ...prev,
         profile_image: dataUrl,
       }));
+      URL.revokeObjectURL(instantBlobUrl);
 
       const optimisticUser = { ...user, profile_image: dataUrl };
       let optimisticTeacher = teacherData ? { ...teacherData } : null;
@@ -1038,6 +1049,7 @@ const Navbar = () => {
       }
     } catch (error) {
       console.error('Upload error:', error);
+      URL.revokeObjectURL(instantBlobUrl);
       // ✅ Rollback រូបភាពចាស់មកវិញបើ Upload បរាជ័យ
       if (typeof setUser === 'function') {
         setUser(previousUser);
