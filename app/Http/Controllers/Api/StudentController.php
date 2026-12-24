@@ -752,8 +752,12 @@ private function ensureQuizAnswersSchemaOnce(): void
                     }
                 }
 
-                $courseIds = $coursesList->pluck('id')->filter()->values();
-                $grades = Grade::whereIn('student_id', $studentIds)->get()->keyBy('course_id');
+               $courseIds = $coursesList->pluck('id')->filter()->values();
+                $grades = Grade::whereIn('student_id', $studentIds)
+                    ->orderBy('updated_at', 'asc')
+                    ->orderBy('id', 'asc')
+                    ->get()
+                    ->keyBy('course_id');
 
                 $allAssignments = $courseIds->isNotEmpty()
                     ? Assignment::select('id', 'course_id', 'total_score')
@@ -1119,13 +1123,19 @@ private function ensureQuizAnswersSchemaOnce(): void
 
             $this->preloadTeachersForCourses($courses);
 
-            $grades = Grade::whereIn('student_id', $studentIds)->get()->keyBy('course_id');
-            $courseIds = $courses->pluck('id');
-
-            $allAssignments = Assignment::select('id', 'course_id', 'total_score')
-                ->whereIn('course_id', $courseIds)
+           $grades = Grade::whereIn('student_id', $studentIds)
+                ->orderBy('updated_at', 'asc')
+                ->orderBy('id', 'asc')
                 ->get()
-                ->groupBy('course_id');
+                ->keyBy('course_id');
+            $courseIds = $courses->pluck('id')->filter()->values();
+
+            $allAssignments = $courseIds->isNotEmpty()
+                ? Assignment::select('id', 'course_id', 'total_score')
+                    ->whereIn('course_id', $courseIds)
+                    ->get()
+                    ->groupBy('course_id')
+                : collect();
             $allAssignmentIds = $allAssignments->flatten()->pluck('id');
 
             $allSubmissions = $allAssignmentIds->isNotEmpty()
@@ -1137,11 +1147,13 @@ private function ensureQuizAnswersSchemaOnce(): void
                     ->groupBy('assignment_id')
                 : collect();
 
-            $quizQuery = Quiz::select('id', 'course_id', 'total_mark')->whereIn('course_id', $courseIds);
-            if ($this->hasQuestionsMarkColumn()) {
+            $quizQuery = $courseIds->isNotEmpty()
+                ? Quiz::select('id', 'course_id', 'total_mark')->whereIn('course_id', $courseIds)
+                : null;
+            if ($quizQuery && $this->hasQuestionsMarkColumn()) {
                 $quizQuery->withSum('questions as questions_total_mark', 'mark');
             }
-            $allQuizzes = $quizQuery->get()->groupBy('course_id');
+            $allQuizzes = $quizQuery ? $quizQuery->get()->groupBy('course_id') : collect();
             $allQuizIds = $allQuizzes->flatten()->pluck('id');
 
             $allAttempts = $allQuizIds->isNotEmpty()
@@ -1168,7 +1180,7 @@ private function ensureQuizAnswersSchemaOnce(): void
                         $submissions = $allSubmissions->get($assign->id, collect());
                         if ($submissions->isNotEmpty()) {
                             $subScore = $submissions->max('score');
-                            $maxScore = $assign->total_score ?? $assign->marks ?? 20;
+                           $maxScore = ((float) ($assign->total_score ?? 0) > 0) ? (float) $assign->total_score : 20;
                             if ($maxScore > 0) {
                                 $totalEarned += $subScore;
                                 $totalMax += $maxScore;
@@ -1192,7 +1204,9 @@ private function ensureQuizAnswersSchemaOnce(): void
                         $attempts = $allAttempts->get($quiz->id, collect());
                         if ($attempts->isNotEmpty()) {
                             $bestScore = $attempts->max('score');
-                            $maxMark = $quiz->total_mark ?? $quiz->questions_total_mark ?? 20;
+                           $maxMark = ((float) ($quiz->total_mark ?? 0) > 0)
+                            ? (float) $quiz->total_mark
+                            : (((float) ($quiz->questions_total_mark ?? 0) > 0) ? (float) $quiz->questions_total_mark : 20);
                             if ($maxMark > 0) {
                                 $totalEarned += $bestScore;
                                 $totalMax += $maxMark;
@@ -1270,8 +1284,11 @@ private function ensureQuizAnswersSchemaOnce(): void
 
             return response()->json($result);
         } catch (\Throwable $e) {
-            Log::error('Student getScores error: ' . $e->getMessage());
-            return response()->json([]);
+           Log::error('Student getScores error: ' . $e->getMessage());
+            return response()->json([
+                'data' => [],
+                'error_debug' => $e->getMessage(),
+            ]);
         }
     }
 
@@ -1283,6 +1300,8 @@ private function ensureQuizAnswersSchemaOnce(): void
         $grade = Grade::with('course')
             ->whereIn('student_id', $studentIds)
             ->where('course_id', $courseId)
+            ->orderByDesc('updated_at')
+            ->orderByDesc('id')
             ->first();
 
         return response()->json($grade);

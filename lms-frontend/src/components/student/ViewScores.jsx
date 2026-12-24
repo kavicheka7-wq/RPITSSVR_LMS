@@ -173,26 +173,28 @@ const persistStudentScoresFast = (uid, scoresList) => {
           if (tchId) avatarMap[`tch_${tchId}`] = rawImg;
           if (nameKey) avatarMap[nameKey] = rawImg;
           schedulePersistTeacherAvatars();
-        } else if (!existingCached || existingCached.length > 25000) {
-          if (cid && !avatarMap[`crs_${cid}`]) {
-            avatarMap[`crs_${cid}`] = rawImg;
-          }
-          if (tchId && !avatarMap[`tch_${tchId}`]) {
-            avatarMap[`tch_${tchId}`] = rawImg;
-          }
-          if (nameKey && !avatarMap[nameKey]) {
-            avatarMap[nameKey] = rawImg;
-          }
+        } else if (
+      !existingCached ||
+      existingCached.length > 25000 ||
+      (rawImg.length <= 25000 && rawImg !== existingCached)
+    ) {
+      if (cid) avatarMap[`crs_${cid}`] = rawImg;
+      if (tchId) avatarMap[`tch_${tchId}`] = rawImg;
+      if (nameKey) avatarMap[nameKey] = rawImg;
 
-          compressTeacherAvatar(rawImg, (crispImg) => {
-            if (crispImg) {
-              if (cid) avatarMap[`crs_${cid}`] = crispImg;
-              if (tchId) avatarMap[`tch_${tchId}`] = crispImg;
-              if (nameKey) avatarMap[nameKey] = crispImg;
-              schedulePersistTeacherAvatars();
-            }
-          });
-        }
+      if (rawImg.length <= 25000) {
+        schedulePersistTeacherAvatars();
+      } else {
+        compressTeacherAvatar(rawImg, (crispImg) => {
+          if (crispImg) {
+            if (cid) avatarMap[`crs_${cid}`] = crispImg;
+            if (tchId) avatarMap[`tch_${tchId}`] = crispImg;
+            if (nameKey) avatarMap[nameKey] = crispImg;
+            schedulePersistTeacherAvatars();
+          }
+        });
+      }
+    }
       }
 
       const isHeavyBase64 =
@@ -592,34 +594,37 @@ const ViewScores = () => {
   // ============================================================================
   const fetchScores = useCallback(
     async (forceRefresh = false) => {
-      if (!forceRefresh) {
-        const cachedList =
-          readStorageJson(getScoresCacheKey(currentStudentId), null) ||
-          readStorageJson(getScoresLegacyCacheKey(currentStudentId), null) ||
-          readStorageJson(
-            `cached_student_scores_list_v10_${currentStudentId}`,
-            null
-          ) ||
-          readStorageJson(CACHE_KEY_SHARED_SCORES, null) ||
-          readStorageJson(CACHE_KEY_SHARED_SCORES_LEGACY, null);
+      const hasLocalUserCache = Boolean(
+    localStorage.getItem(getScoresCacheKey(currentStudentId))
+  );
 
-        if (Array.isArray(cachedList) && cachedList.length > 0) {
-          setGrades(cachedList);
-          STUDENT_SCORES_MEM_CACHE.grades = cachedList;
-        }
-      }
+  if (!forceRefresh && hasLocalUserCache) {
+    const cachedList =
+      (Array.isArray(STUDENT_SCORES_MEM_CACHE.grades) &&
+      STUDENT_SCORES_MEM_CACHE.grades.length > 0
+        ? STUDENT_SCORES_MEM_CACHE.grades
+        : null) ||
+      readStorageJson(getScoresCacheKey(currentStudentId), null) ||
+      readStorageJson(getScoresLegacyCacheKey(currentStudentId), null);
 
-      // ✅ ដំឡើង Cache TTL ពី 4s មក 30s ដើម្បីកាត់បន្ថយការបាញ់ API ជាន់គ្នាទៅ Server
-      const now = Date.now();
-      if (
-        !forceRefresh &&
-        STUDENT_SCORES_MEM_CACHE.uid === currentStudentId &&
-        Array.isArray(STUDENT_SCORES_MEM_CACHE.grades) &&
-        STUDENT_SCORES_MEM_CACHE.grades.length > 0 &&
-        now - STUDENT_SCORES_MEM_CACHE.lastSyncedAt < 2000
-      ) {
-        return;
-      }
+    if (Array.isArray(cachedList) && cachedList.length > 0) {
+      setGrades(cachedList);
+      STUDENT_SCORES_MEM_CACHE.grades = cachedList;
+    }
+  }
+
+  // ✅ Smart Cache TTL 10s (ប៉ុន្តែបើទើបសម្អាត Cache ក្រោយប្រឡង/ដាក់កិច្ចការ ត្រូវទាញថ្មីភ្លាម)
+  const now = Date.now();
+  if (
+    !forceRefresh &&
+    hasLocalUserCache &&
+    STUDENT_SCORES_MEM_CACHE.uid === currentStudentId &&
+    Array.isArray(STUDENT_SCORES_MEM_CACHE.grades) &&
+    STUDENT_SCORES_MEM_CACHE.grades.length > 0 &&
+    now - STUDENT_SCORES_MEM_CACHE.lastSyncedAt < 10000
+  ) {
+    return;
+  }
 
       if (abortControllerRef.current) {
         abortControllerRef.current.abort();
@@ -685,9 +690,7 @@ const ViewScores = () => {
           JSON.stringify(validList);
 
         STUDENT_SCORES_MEM_CACHE.uid = currentStudentId;
-        if (validList.length > 0) {
-          STUDENT_SCORES_MEM_CACHE.lastSyncedAt = Date.now();
-        }
+        STUDENT_SCORES_MEM_CACHE.lastSyncedAt = Date.now();
 
         if (hasChanged) {
           STUDENT_SCORES_MEM_CACHE.grades = validList;
@@ -711,7 +714,7 @@ const ViewScores = () => {
     const handleVisibilityOrFocus = () => {
       if (
         document.visibilityState === 'visible' &&
-        Date.now() - STUDENT_SCORES_MEM_CACHE.lastSyncedAt > 2000
+        Date.now() - STUDENT_SCORES_MEM_CACHE.lastSyncedAt > 5000
       ) {
         fetchScores(true);
       }
@@ -721,7 +724,7 @@ const ViewScores = () => {
       if (document.visibilityState === 'visible') {
         fetchScores(true);
       }
-    }, 10000);
+    }, 60000);
 
     window.addEventListener('focus', handleVisibilityOrFocus);
     document.addEventListener('visibilitychange', handleVisibilityOrFocus);
@@ -788,8 +791,10 @@ const ViewScores = () => {
     ) {
       return trimmed;
     }
-    const baseUrl = (
-      import.meta.env.VITE_API_URL || 'http://localhost:8000'
+   const baseUrl = (
+      import.meta.env.VITE_API_URL ||
+      api.defaults?.baseURL ||
+      'http://localhost:8000/api'
     ).replace(/\/api\/?$/, '');
     const cleanPath = trimmed.replace(/^\/?storage\//, '').replace(/^\/+/, '');
     return `${baseUrl}/storage/${cleanPath}`;
@@ -1144,7 +1149,9 @@ const ViewScores = () => {
               </div>
               <div className="min-w-0">
                 <span className="block text-base sm:text-xl font-black text-white leading-none">
-                  {averageFinalScore} {t('ពិន្ទុ', 'pts')}
+                  {scoredGrades.length > 0
+                    ? `${averageFinalScore} ${t('ពិន្ទុ', 'pts')}`
+                    : '—'}
                 </span>
                 <span className="block text-[11px] sm:text-xs font-bold text-blue-200/90 truncate mt-1">
                   {t('ពិន្ទុមធ្យមភាគរួម', 'Average Score')}
@@ -1241,7 +1248,7 @@ const ViewScores = () => {
               <span>
                 {t('គ្រូដាក់ពិន្ទុ៖', 'Graded:')}{' '}
                 {componentAverages.totalGradedParts}/
-                {componentAverages.maxPossibleParts || 4} {t('ផ្នែក', 'parts')}
+               {componentAverages.maxPossibleParts} {t('ផ្នែក', 'parts')}
               </span>
             </span>
           </div>
@@ -1336,7 +1343,7 @@ const ViewScores = () => {
                 <th className="px-4 py-4 text-center text-[11px] font-extrabold text-gray-500 uppercase tracking-wider w-14 whitespace-nowrap">
                   {t('ល.រ', 'No')}
                 </th>
-                <th className="px-6 py-4 text-left text-[11px] font-extrabold text-gray-500 uppercase tracking-wider whitespace-nowrap sticky left-0 bg-inherit z-10">
+                <th className="px-6 py-4 text-left text-[11px] font-extrabold text-gray-500 uppercase tracking-wider whitespace-nowrap">
                   {t('មុខវិជ្ជាសិក្សា', 'Course')}
                 </th>
                 <th className="px-6 py-4 text-left text-[11px] font-extrabold text-gray-500 uppercase tracking-wider whitespace-nowrap">
@@ -1393,7 +1400,7 @@ const ViewScores = () => {
                   const teacherMeta = resolveGradeTeacherMeta(grade);
                   const avatarKey = `scr_t_${grade.course?.id || grade.course_id || idx}`;
                   const hasTeacherAvatar = Boolean(
-                    teacherMeta.image && !failedAvatars[avatarKey]
+                    teacherMeta.image && failedAvatars[avatarKey] !== teacherMeta.image
                   );
 
                   const courseName =
@@ -1412,7 +1419,7 @@ const ViewScores = () => {
                         {idx + 1}
                       </td>
 
-                      <td className="px-6 py-4 whitespace-nowrap align-middle sticky left-0 bg-inherit z-10">
+                      <td className="px-6 py-4 whitespace-nowrap align-middle ">
                         <div className="flex items-center gap-3">
                           <div className="std-scr-badge-indigo h-9 w-9 rounded-xl bg-indigo-50 text-indigo-600 border border-indigo-100 flex items-center justify-center shrink-0">
                             <BookOpenIcon className="h-4 w-4 stroke-[2.2]" />
@@ -1442,7 +1449,7 @@ const ViewScores = () => {
                                 onError={() =>
                                   setFailedAvatars((prev) => ({
                                     ...prev,
-                                    [avatarKey]: true,
+                                    [avatarKey]: teacherMeta.image,
                                   }))
                                 }
                               />
@@ -1579,7 +1586,7 @@ const ViewScores = () => {
               const teacherMeta = resolveGradeTeacherMeta(grade);
               const avatarKey = `mob_scr_t_${grade.course?.id || grade.course_id || idx}`;
               const hasTeacherAvatar = Boolean(
-                teacherMeta.image && !failedAvatars[avatarKey]
+                teacherMeta.image && failedAvatars[avatarKey] !== teacherMeta.image
               );
 
               const courseName =
@@ -1667,7 +1674,7 @@ const ViewScores = () => {
                             onError={() =>
                               setFailedAvatars((prev) => ({
                                 ...prev,
-                                [avatarKey]: true,
+                                [avatarKey]: teacherMeta.image,
                               }))
                             }
                           />
