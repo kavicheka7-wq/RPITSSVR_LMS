@@ -28,6 +28,8 @@ import {
   ChartBarIcon,
   ChatBubbleLeftEllipsisIcon,
   DocumentTextIcon,
+  EyeIcon,
+  ArrowTopRightOnSquareIcon,
 } from '@heroicons/react/24/outline';
 
 // ============================================================================
@@ -446,6 +448,56 @@ const StudentAssignments = () => {
   const [uploadFile, setUploadFile] = useState(null);
   const [submittingFile, setSubmittingFile] = useState(false);
   const [submitError, setSubmitError] = useState('');
+  const [previewModal, setPreviewModal] = useState({
+    open: false,
+    loading: false,
+    error: '',
+    fileName: '',
+    blobUrl: '',
+    downloadUrl: '',
+    kind: 'other',
+  });
+  const previewBlobUrlRef = useRef('');
+  const previewReqIdRef = useRef(0);
+
+  const closePreviewModal = useCallback(() => {
+    previewReqIdRef.current += 1;
+    if (previewBlobUrlRef.current && previewBlobUrlRef.current.startsWith('blob:')) {
+      URL.revokeObjectURL(previewBlobUrlRef.current);
+      previewBlobUrlRef.current = '';
+    }
+    setPreviewModal({
+      open: false,
+      loading: false,
+      error: '',
+      fileName: '',
+      blobUrl: '',
+      downloadUrl: '',
+      kind: 'other',
+    });
+  }, []);
+
+  useEffect(() => {
+    if (!previewModal.open) return;
+    const prevOverflow = document.body.style.overflow;
+    document.body.style.overflow = 'hidden';
+    const handleKeyDown = (e) => {
+      if (e.key === 'Escape') closePreviewModal();
+    };
+    window.addEventListener('keydown', handleKeyDown);
+    return () => {
+      document.body.style.overflow = prevOverflow;
+      window.removeEventListener('keydown', handleKeyDown);
+    };
+  }, [previewModal.open, closePreviewModal]);
+
+  useEffect(() => {
+    return () => {
+      if (previewBlobUrlRef.current && previewBlobUrlRef.current.startsWith('blob:')) {
+        URL.revokeObjectURL(previewBlobUrlRef.current);
+      }
+    };
+  }, []);
 
   useEffect(() => {
     if (!submitModalOpen) return;
@@ -526,6 +578,206 @@ const StudentAssignments = () => {
 
     return `${backendBase}/api/download-file?path=${encodeURIComponent(cleanPath)}${idParam}`;
   }, []);
+
+  const getPreviewKind = (fileName = '', mimeType = '') => {
+    const ext = String(fileName || '').split('.').pop()?.toLowerCase() || '';
+    const mime = String(mimeType || '').toLowerCase();
+    if (ext === 'pdf' || mime.includes('pdf')) return 'pdf';
+    if (['png', 'jpg', 'jpeg', 'gif', 'webp', 'svg'].includes(ext) || mime.startsWith('image/')) {
+      return 'image';
+    }
+    if (['txt', 'csv', 'json', 'md'].includes(ext) || mime.startsWith('text/')) {
+      return 'text';
+    }
+    return 'other';
+  };
+
+  const inferMimeType = (fileName = '', fallbackMime = '') => {
+    const ext = String(fileName || '').split('.').pop()?.toLowerCase() || '';
+    if (ext === 'pdf') return 'application/pdf';
+    if (ext === 'png') return 'image/png';
+    if (ext === 'jpg' || ext === 'jpeg') return 'image/jpeg';
+    if (ext === 'webp') return 'image/webp';
+    if (ext === 'gif') return 'image/gif';
+    if (ext === 'svg') return 'image/svg+xml';
+    if (ext === 'txt') return 'text/plain;charset=utf-8';
+    return fallbackMime || 'application/octet-stream';
+  };
+
+  // ✅ ទាញឯកសារជា Blob ដើម្បីបើកមើលផ្ទាល់ក្នុង Modal ដោយមិនបង្ខំដោនលោត
+  const handleOpenFilePreview = useCallback(
+    async (pathOrSub, itemId = null, isAssignmentAttachment = false, displayFileName = '') => {
+      const rawPath =
+        typeof pathOrSub === 'object' && pathOrSub !== null
+          ? pathOrSub.file_path || pathOrSub.file_url || ''
+          : pathOrSub;
+      const resolvedId =
+        itemId ||
+        (typeof pathOrSub === 'object' && pathOrSub !== null ? pathOrSub.id : null);
+
+      if (!rawPath || typeof rawPath !== 'string') return;
+      const trimmed = rawPath.trim();
+      if (!trimmed) return;
+
+      const fileName =
+        displayFileName ||
+        (typeof pathOrSub === 'object' && pathOrSub?.original_filename) ||
+        trimmed.split('/').pop()?.split('?')[0] ||
+        'document';
+
+      const downloadUrl = getStorageUrl(pathOrSub, resolvedId, isAssignmentAttachment);
+      const reqId = ++previewReqIdRef.current;
+
+      if (previewBlobUrlRef.current && previewBlobUrlRef.current.startsWith('blob:')) {
+        URL.revokeObjectURL(previewBlobUrlRef.current);
+        previewBlobUrlRef.current = '';
+      }
+
+      const initialKind = getPreviewKind(fileName);
+
+      if (trimmed.startsWith('data:') || trimmed.startsWith('blob:')) {
+        setPreviewModal({
+          open: true,
+          loading: false,
+          error: '',
+          fileName,
+          blobUrl: trimmed,
+          downloadUrl: trimmed,
+          kind: initialKind,
+        });
+        return;
+      }
+
+      setPreviewModal({
+        open: true,
+        loading: true,
+        error: '',
+        fileName,
+        blobUrl: '',
+        downloadUrl,
+        kind: initialKind,
+      });
+
+      const backendBase = (
+        import.meta.env.VITE_API_URL ||
+        api.defaults?.baseURL ||
+        'http://localhost:8000/api'
+      ).replace(/\/api\/?$/, '');
+
+      try {
+        // ✅ បើជា URL ខាងក្រៅ (ដូចជា Cloudflare R2) ឱ្យបើកផ្ទាល់ក្នុង Modal
+        if (trimmed.startsWith('http://') || trimmed.startsWith('https://') || trimmed.startsWith('//')) {
+          const fullUrl = trimmed.startsWith('//') ? `https:${trimmed}` : trimmed;
+          const urlObj = new URL(fullUrl);
+          const backendOrigin = new URL(backendBase).origin;
+          if (urlObj.origin !== backendOrigin) {
+            setPreviewModal({
+              open: true,
+              loading: false,
+              error: '',
+              fileName,
+              blobUrl: fullUrl,
+              downloadUrl: fullUrl,
+              kind: initialKind,
+            });
+            return;
+          }
+        }
+
+        let cleanPath = trimmed;
+        if (cleanPath.startsWith('http://') || cleanPath.startsWith('https://') || cleanPath.startsWith('//')) {
+          try {
+            const u = new URL(cleanPath.startsWith('//') ? `https:${cleanPath}` : cleanPath);
+            cleanPath = u.pathname;
+          } catch {}
+        }
+        cleanPath = cleanPath.replace(/^\/?storage\//, '').replace(/^\/+/, '');
+
+        let rawBlob = null;
+        try {
+          const params = { path: cleanPath };
+          if (resolvedId) {
+            if (isAssignmentAttachment) params.assignment_id = resolvedId;
+            else params.submission_id = resolvedId;
+          }
+          const res = await api.get('/download-file', {
+            params,
+            responseType: 'blob',
+          });
+          if (
+            res.data instanceof Blob &&
+            res.data.size > 0 &&
+            !String(res.data.type).includes('json') &&
+            !String(res.data.type).includes('html')
+          ) {
+            rawBlob = res.data;
+          }
+        } catch {}
+
+        // ✅ Fallback ទាញពី /storage/ ផ្ទាល់ បើ /api/download-file មិនឆ្លើយតប
+        if (!rawBlob) {
+          const storageRes = await fetch(`${backendBase}/storage/${cleanPath}`);
+          if (storageRes.ok) {
+            const b = await storageRes.blob();
+            if (b && b.size > 0 && !String(b.type).includes('html')) {
+              rawBlob = b;
+            }
+          }
+        }
+
+        if (!rawBlob) {
+          throw new Error('File not found');
+        }
+
+        const resolvedMime = inferMimeType(fileName, rawBlob.type);
+        const typedBlob = new Blob([rawBlob], { type: resolvedMime });
+        const objectUrl = URL.createObjectURL(typedBlob);
+
+        if (reqId !== previewReqIdRef.current) {
+          URL.revokeObjectURL(objectUrl);
+          return;
+        }
+
+        previewBlobUrlRef.current = objectUrl;
+        setPreviewModal({
+          open: true,
+          loading: false,
+          error: '',
+          fileName,
+          blobUrl: objectUrl,
+          downloadUrl,
+          kind: getPreviewKind(fileName, resolvedMime),
+        });
+      } catch (err) {
+        if (reqId !== previewReqIdRef.current) return;
+        console.error('File preview error:', err);
+        setPreviewModal((prev) => ({
+          ...prev,
+          loading: false,
+          error: t(
+            'មិនអាចបើកមើលឯកសារផ្ទាល់បានទេ សូមចុចប៊ូតុង «ទាញយក» ខាងលើដើម្បីរក្សាទុក។',
+            'Could not load preview. Click "Download" above to save the file.'
+          ),
+        }));
+      }
+    },
+    [getStorageUrl, t]
+  );
+
+  const handleDownloadFromPreview = useCallback(() => {
+    const href = previewModal.blobUrl || previewModal.downloadUrl;
+    if (!href || href === '#') return;
+    const link = document.createElement('a');
+    link.href = href;
+    link.setAttribute('download', previewModal.fileName || 'assignment-file');
+    if (!href.startsWith('blob:') && !href.startsWith('data:')) {
+      link.setAttribute('target', '_blank');
+      link.setAttribute('rel', 'noopener noreferrer');
+    }
+    document.body.appendChild(link);
+    link.click();
+    link.parentNode.removeChild(link);
+  }, [previewModal]);
 
   const fetchStudentCourses = useCallback(async () => {
     const now = Date.now();
@@ -1496,20 +1748,25 @@ const StudentAssignments = () => {
                       </strong>
                     </span>
 
-                    {teacherAttachmentPath && (
-                      <a
-                        href={getStorageUrl(teacherAttachmentPath, assign.id, true)}
-                        target="_blank"
-                        rel="noopener noreferrer"
-                        
-                        className="std-asg-badge-blue inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl bg-blue-50 text-blue-700 border border-blue-200 hover:bg-blue-100 font-extrabold transition-colors"
-                      >
-                        <DocumentTextIcon className="h-4 w-4 shrink-0" />
-                        <span>
-                          {assign.original_filename || t('ឯកសារលំហាត់គ្រូ', 'Assignment File')}
-                        </span>
-                      </a>
-                    )}
+                   {teacherAttachmentPath && (
+                  <button
+                    type="button"
+                    onClick={() =>
+                      handleOpenFilePreview(
+                        teacherAttachmentPath,
+                        assign.id,
+                        true,
+                        assign.original_filename || t('ឯកសារលំហាត់គ្រូ', 'Assignment File')
+                      )
+                    }
+                    className="std-asg-badge-blue inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl bg-blue-50 text-blue-700 border border-blue-200 hover:bg-blue-100 font-extrabold transition-colors cursor-pointer"
+                  >
+                    <DocumentTextIcon className="h-4 w-4 shrink-0" />
+                    <span>
+                      {assign.original_filename || t('ឯកសារលំហាត់គ្រូ', 'Assignment File')}
+                    </span>
+                  </button>
+                )}
                   </div>
                 </div>
 
@@ -1559,22 +1816,31 @@ const StudentAssignments = () => {
                           String(submission.file_path).startsWith('data:') ||
                           String(submission.file_path).startsWith('blob:')) && (
                           <div className="std-asg-divider pt-2 border-t border-gray-200/70 flex items-center justify-between gap-2">
-                            <a
-                              href={getStorageUrl(submission, submission.id, false)}
-                              target="_blank"
-                              rel="noopener noreferrer"
-                              
-                              className="inline-flex items-center gap-1.5 text-xs font-extrabold text-indigo-600 dark:text-indigo-400 hover:underline cursor-pointer"
-                            >
-                              <ArrowDownTrayIcon className="h-4 w-4 stroke-[2.2]" />
-                              <span>
-                                {t(
-                                  'ទាញយកឯកសារដែលបានផ្ញើ',
-                                  'Download Submitted File'
-                                )}
-                              </span>
-                            </a>
-                          </div>
+                        <button
+                          type="button"
+                          onClick={() =>
+                            handleOpenFilePreview(
+                              submission,
+                              submission.id,
+                              false,
+                              submission.original_filename || t('ឯកសារដែលបានផ្ញើ', 'Submitted File')
+                            )
+                          }
+                          className="inline-flex items-center gap-1.5 text-xs font-extrabold text-indigo-600 dark:text-indigo-400 hover:underline cursor-pointer"
+                        >
+                          <EyeIcon className="h-4 w-4 stroke-[2.2]" />
+                          <span>{t('មើលឯកសារដែលបានផ្ញើ', 'Preview Submitted File')}</span>
+                        </button>
+                        <a
+                          href={getStorageUrl(submission, submission.id, false)}
+                          target="_blank"
+                          rel="noopener noreferrer"
+                          className="inline-flex items-center gap-1 text-xs font-extrabold text-emerald-600 dark:text-emerald-400 hover:underline cursor-pointer"
+                        >
+                          <ArrowDownTrayIcon className="h-4 w-4 stroke-[2.2]" />
+                          <span>{t('ទាញយក', 'Download')}</span>
+                        </a>
+                      </div>
                         )}
                     </div>
                   ) : isOverdue ? (
@@ -1666,10 +1932,10 @@ const StudentAssignments = () => {
           <div
             className="fixed inset-0 m-0 z-[9999] w-screen h-screen flex items-end sm:items-center justify-center bg-slate-950/75 md:backdrop-blur-md p-0 sm:p-4 overflow-y-auto animate-fadeIn"
             onClick={() => {
-            if (submittingFile) return;
-            setSubmitModalOpen(false);
-            setSubmitError('');
-          }}
+              if (submittingFile) return;
+              setSubmitModalOpen(false);
+              setSubmitError('');
+            }}
           >
             <div
               className="std-asg-surface bg-white rounded-t-3xl sm:rounded-[1.75rem] shadow-2xl w-full max-w-lg overflow-hidden border border-gray-200 dark:border-slate-700"
@@ -1684,11 +1950,13 @@ const StudentAssignments = () => {
                 </h2>
                 <button
                   type="button"
+                  disabled={submittingFile}
                   onClick={() => {
+                    if (submittingFile) return;
                     setSubmitModalOpen(false);
                     setSubmitError('');
                   }}
-                  className="std-asg-code-pill p-2 hover:bg-gray-200 rounded-xl transition text-gray-500 hover:text-gray-800 border border-gray-200 cursor-pointer"
+                  className="std-asg-code-pill p-2 hover:bg-gray-200 rounded-xl transition text-gray-500 hover:text-gray-800 border border-gray-200 cursor-pointer disabled:opacity-50"
                 >
                   <XMarkIcon className="h-5 w-5" />
                 </button>
@@ -1746,11 +2014,13 @@ const StudentAssignments = () => {
                   <div className="flex justify-end gap-3 pt-2">
                     <button
                       type="button"
+                      disabled={submittingFile}
                       onClick={() => {
+                        if (submittingFile) return;
                         setSubmitModalOpen(false);
                         setSubmitError('');
                       }}
-                      className="std-asg-code-pill px-5 py-2.5 border border-gray-200 rounded-xl text-xs sm:text-sm font-extrabold text-gray-700 hover:bg-gray-100 transition cursor-pointer"
+                      className="std-asg-code-pill px-5 py-2.5 border border-gray-200 rounded-xl text-xs sm:text-sm font-extrabold text-gray-700 hover:bg-gray-100 transition cursor-pointer disabled:opacity-50"
                     >
                       {t('បោះបង់', 'Cancel')}
                     </button>
@@ -1773,6 +2043,133 @@ const StudentAssignments = () => {
                     </button>
                   </div>
                 </form>
+              </div>
+            </div>
+          </div>,
+          document.body
+        )}
+
+        {/* ================================================================== */}
+      {/* 📌 5.5. BUILT-IN FILE PREVIEW MODAL (បើកមើលសិន + ប៊ូតុងទាញយក)      */}
+      {/* ================================================================== */}
+      {previewModal.open &&
+        typeof document !== 'undefined' &&
+        createPortal(
+          <div
+            className="fixed inset-0 m-0 z-[9999] w-screen h-screen flex items-center justify-center bg-slate-950/85 md:backdrop-blur-md p-2 sm:p-4 animate-fadeIn"
+            onClick={closePreviewModal}
+          >
+            <div
+              className="std-asg-surface bg-white rounded-2xl sm:rounded-3xl shadow-2xl w-full max-w-5xl overflow-hidden border border-gray-200 dark:border-slate-700 flex flex-col max-h-[92vh]"
+              onClick={(e) => e.stopPropagation()}
+            >
+              {/* Header */}
+              <div className="std-asg-modal-bar px-4 sm:px-6 py-3.5 sm:py-4 border-b border-gray-100 flex items-center justify-between gap-3 bg-gray-50/70 shrink-0">
+                <div className="flex items-center gap-2.5 min-w-0">
+                  <span className="std-asg-badge-blue p-2 rounded-xl bg-blue-50 text-blue-600 border border-blue-200 shrink-0">
+                    <DocumentTextIcon className="h-5 w-5" />
+                  </span>
+                  <h3
+                    className="std-asg-text-primary text-sm sm:text-base font-extrabold text-gray-900 truncate"
+                    title={previewModal.fileName}
+                  >
+                    {previewModal.fileName}
+                  </h3>
+                </div>
+
+                <div className="flex items-center gap-2 shrink-0">
+                  {previewModal.blobUrl && previewModal.kind !== 'other' && (
+                    <a
+                      href={previewModal.blobUrl}
+                      target="_blank"
+                      rel="noopener noreferrer"
+                      className="std-asg-code-pill inline-flex items-center gap-1.5 px-3 py-2 rounded-xl bg-white border border-gray-200 hover:bg-gray-100 text-gray-700 text-xs font-extrabold transition-colors"
+                    >
+                      <ArrowTopRightOnSquareIcon className="h-4 w-4" />
+                      <span className="hidden sm:inline">{t('បើកផ្ទាំងថ្មី', 'Open Tab')}</span>
+                    </a>
+                  )}
+
+                  <button
+                    type="button"
+                    onClick={handleDownloadFromPreview}
+                    disabled={previewModal.loading}
+                    className="inline-flex items-center gap-1.5 px-3.5 sm:px-4 py-2 rounded-xl bg-indigo-600 hover:bg-indigo-700 text-white text-xs font-extrabold transition-colors shadow-sm cursor-pointer disabled:opacity-50"
+                  >
+                    <ArrowDownTrayIcon className="h-4 w-4 stroke-[2.2]" />
+                    <span>{t('ទាញយក', 'Download')}</span>
+                  </button>
+
+                  <button
+                    type="button"
+                    onClick={closePreviewModal}
+                    className="std-asg-code-pill p-2 rounded-xl bg-white border border-gray-200 hover:bg-rose-50 hover:text-rose-600 text-gray-500 transition-colors cursor-pointer"
+                  >
+                    <XMarkIcon className="h-5 w-5" />
+                  </button>
+                </div>
+              </div>
+
+              {/* Body */}
+              <div className="std-asg-subbox relative flex-1 min-h-[65vh] sm:min-h-[75vh] bg-gray-100 flex items-center justify-center overflow-auto">
+                {previewModal.loading ? (
+                  <div className="flex flex-col items-center gap-3 p-8 text-center">
+                    <ArrowPathIcon className="h-9 w-9 text-indigo-600 animate-spin" />
+                    <p className="std-asg-text-secondary text-xs sm:text-sm font-bold text-gray-600">
+                      {t('កំពុងបើកឯកសារ...', 'Loading document preview...')}
+                    </p>
+                  </div>
+                ) : previewModal.error ? (
+                  <div className="flex flex-col items-center gap-3 p-8 text-center max-w-md">
+                    <ExclamationCircleIcon className="h-12 w-12 text-rose-500" />
+                    <p className="std-asg-text-primary text-sm font-bold text-gray-800">
+                      {previewModal.error}
+                    </p>
+                    <button
+                      type="button"
+                      onClick={handleDownloadFromPreview}
+                      className="inline-flex items-center gap-2 px-5 py-2.5 rounded-xl bg-indigo-600 hover:bg-indigo-700 text-white text-xs font-extrabold cursor-pointer"
+                    >
+                      <ArrowDownTrayIcon className="h-4 w-4" />
+                      <span>{t('ទាញយកឯកសារ', 'Download File')}</span>
+                    </button>
+                  </div>
+                ) : previewModal.kind === 'pdf' || previewModal.kind === 'text' ? (
+                  <iframe
+                    src={previewModal.blobUrl}
+                    title={previewModal.fileName}
+                    className="w-full h-[75vh] sm:h-[80vh] border-0 bg-white"
+                  />
+                ) : previewModal.kind === 'image' ? (
+                  <div className="p-4 flex items-center justify-center w-full h-full">
+                    <img
+                      src={previewModal.blobUrl}
+                      alt={previewModal.fileName}
+                      className="max-w-full max-h-[75vh] object-contain rounded-xl shadow-md"
+                    />
+                  </div>
+                ) : (
+                  <div className="flex flex-col items-center gap-3.5 p-8 text-center max-w-md">
+                    <DocumentTextIcon className="h-14 w-14 text-indigo-400" />
+                    <h4 className="std-asg-text-primary text-base font-extrabold text-gray-900 break-all">
+                      {previewModal.fileName}
+                    </h4>
+                    <p className="std-asg-text-secondary text-xs sm:text-sm text-gray-500 font-medium">
+                      {t(
+                        'ប្រភេទឯកសារនេះ (Word / PowerPoint / Excel / ZIP) មិនអាចបង្ហាញផ្ទាល់ក្នុងកម្មវិធីរុករកបានទេ សូមចុចប៊ូតុងខាងក្រោមដើម្បីទាញយកមកបើកមើល។',
+                        'This file type cannot be previewed directly in the browser. Click below to download it.'
+                      )}
+                    </p>
+                    <button
+                      type="button"
+                      onClick={handleDownloadFromPreview}
+                      className="inline-flex items-center gap-2 px-5 py-2.5 rounded-xl bg-indigo-600 hover:bg-indigo-700 text-white text-xs sm:text-sm font-extrabold shadow-sm cursor-pointer"
+                    >
+                      <ArrowDownTrayIcon className="h-4 w-4 stroke-[2.2]" />
+                      <span>{t('ទាញយកឯកសារឥឡូវនេះ', 'Download Now')}</span>
+                    </button>
+                  </div>
+                )}
               </div>
             </div>
           </div>,

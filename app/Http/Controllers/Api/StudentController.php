@@ -1640,7 +1640,7 @@ private function ensureQuizAnswersSchemaOnce(): void
         $student = auth()->user();
         $studentIds = $this->getStudentAllIds($student);
         $assignment = Assignment::findOrFail($request->assignment_id);
-        
+
         if ($assignment->due_date) {
                     $rawDue = trim((string) ($assignment->getRawOriginal('due_date') ?? $assignment->due_date));
                     $dueCarbon = Carbon::parse($rawDue, 'Asia/Phnom_Penh');
@@ -1679,10 +1679,12 @@ private function ensureQuizAnswersSchemaOnce(): void
             'submitted_at' => now(),
         ]);
 
-        if ($hasOrigNameCol) {
+        
+            if ($hasOrigNameCol) {
             DB::table('assignment_submissions')
                 ->where('id', $submission->id)
                 ->update(['original_filename' => $originalName]);
+            $submission->original_filename = $originalName;
         }
 
         // ✅ រក្សាទុក Base64 នៅផ្ទៃខាងក្រោយ ក្រោយផ្ញើ Response រួច (មិនឱ្យយឺត API)
@@ -2115,16 +2117,20 @@ private function ensureQuizAnswersSchemaOnce(): void
             $this->preloadTeachersForCourses($rawItems->pluck('course')->filter());
 
             $assignmentIds = $rawItems->pluck('id');
+$subCols = [
+            'id', 'assignment_id', 'student_id', 'file_path', 'submitted_at', 'score', 'feedback', 'created_at', 'updated_at',
+        ];
+        if ($this->hasColumnCached('assignment_submissions', 'original_filename')) {
+            $subCols[] = 'original_filename';
+        }
 
-            $submissions = $assignmentIds->isNotEmpty()
-                ? AssignmentSubmission::select([
-                    'id', 'assignment_id', 'student_id', 'file_path', 'submitted_at', 'score', 'feedback', 'created_at', 'updated_at',
-                ])
-                    ->whereIn('student_id', $studentIds)
-                    ->whereIn('assignment_id', $assignmentIds)
-                    ->get()
-                    ->keyBy('assignment_id')
-                : collect();
+        $submissions = $assignmentIds->isNotEmpty()
+            ? AssignmentSubmission::select($subCols)
+                ->whereIn('student_id', $studentIds)
+                ->whereIn('assignment_id', $assignmentIds)
+                ->get()
+                ->keyBy('assignment_id')
+            : collect();
 
             $items = $rawItems->map(function ($assignment) use ($submissions) {
                 $submission = $submissions->get($assignment->id);
@@ -2147,13 +2153,14 @@ private function ensureQuizAnswersSchemaOnce(): void
                     'marks' => $assignment->marks ?? $assignment->total_score ?? 20,
                     'total_score' => $assignment->total_score ?? $assignment->marks ?? 20,
                     'course' => $courseData,
-                    'submission' => $submission ? [
-                        'id' => $submission->id,
-                        'file_path' => $submission->file_path ?? null,
-                        'submitted_at' => $submission->submitted_at ?? $submission->created_at ?? null,
-                        'score' => $submission->score ?? null,
-                        'feedback' => $submission->feedback ?? null,
-                    ] : null,
+                   'submission' => $submission ? [
+                    'id' => $submission->id,
+                    'file_path' => $submission->file_path ?? null,
+                    'original_filename' => $submission->original_filename ?? basename((string) ($submission->file_path ?? '')),
+                    'submitted_at' => $submission->submitted_at ?? $submission->created_at ?? null,
+                    'score' => $submission->score ?? null,
+                    'feedback' => $submission->feedback ?? null,
+                ] : null,
                 ];
             });
 
