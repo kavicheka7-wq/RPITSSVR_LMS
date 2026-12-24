@@ -224,6 +224,9 @@ class TeacherStudentController extends Controller
         ->values()
         ->all();
 
+        if (empty($rawEnrolledIds)) {
+        return $courseMap;
+}
     $matchedStudents = Student::select('id', 'user_id', 'email', 'department_id')
         ->whereIn('id', $rawEnrolledIds)
         ->orWhereIn('user_id', $rawEnrolledIds)
@@ -331,11 +334,12 @@ class TeacherStudentController extends Controller
                     ->unique()
                     ->all();
 
-                $teacherCourses = Course::whereIn('teacher_id', $teacherIds)
-                    ->when(!empty($lessonCourseIds), function ($q) use ($lessonCourseIds) {
-                        $q->orWhereIn('id', $lessonCourseIds);
-                    })
-                    ->get(['id', 'course_code', 'course_name', 'department_id']);
+               $teacherCourses = Course::where(function ($q) use ($teacherIds, $lessonCourseIds) {
+                $q->whereIn('teacher_id', $teacherIds);
+                if (!empty($lessonCourseIds)) {
+                    $q->orWhereIn('id', $lessonCourseIds);
+                }
+                })->get(['id', 'course_code', 'course_name', 'department_id']);
                     $teacherCourseIds = $teacherCourses->pluck('id')
                     ->map(fn ($id) => (int) $id)
                     ->toArray();
@@ -523,9 +527,20 @@ class TeacherStudentController extends Controller
             $teacher = $this->resolveTeacherRecord();
             $teacherIds = $this->getTeacherIds();
 
-            $courses = Course::whereIn('teacher_id', $teacherIds)
-                ->get(['id', 'course_code', 'course_name', 'department_id']);
+           $lessonCourseIds = DB::table('lessons')
+            ->where('created_by', Auth::id())
+            ->pluck('course_id')
+            ->filter()
+            ->map(fn ($id) => (int) $id)
+            ->unique()
+            ->all();
 
+        $courses = Course::where(function ($q) use ($teacherIds, $lessonCourseIds) {
+            $q->whereIn('teacher_id', $teacherIds);
+            if (!empty($lessonCourseIds)) {
+                $q->orWhereIn('id', $lessonCourseIds);
+            }
+        })->get(['id', 'course_code', 'course_name', 'department_id']);
             $courseIds = $courses->pluck('id')->map(fn ($id) => (int) $id)->toArray();
 
             $deptIds = [];
@@ -582,17 +597,56 @@ class TeacherStudentController extends Controller
     public function show($studentId)
     {
         try {
-            $student = Student::with([
-                'department:id,department_name',
-                'user:id,status,email,profile_image',
-                'role:id,role_name',
-            ])
-                ->where(function ($q) use ($studentId) {
-                    $q->where('id', $studentId)
-                      ->orWhere('user_id', $studentId);
-                })
-                ->firstOrFail();
+            $teacher = $this->resolveTeacherRecord();
+        $teacherIds = $this->getTeacherIds();
+        $lessonCourseIds = DB::table('lessons')
+            ->where('created_by', Auth::id())
+            ->pluck('course_id')
+            ->filter()
+            ->map(fn ($id) => (int) $id)
+            ->unique()
+            ->all();
 
+        $teacherCourses = Course::where(function ($q) use ($teacherIds, $lessonCourseIds) {
+            $q->whereIn('teacher_id', $teacherIds);
+            if (!empty($lessonCourseIds)) {
+                $q->orWhereIn('id', $lessonCourseIds);
+            }
+        })->get(['id', 'department_id']);
+
+        $teacherCourseIds = $teacherCourses->pluck('id')->map(fn ($id) => (int) $id)->all();
+        $teacherDeptIds = array_values(array_unique(array_filter(array_merge(
+            $teacher && $teacher->department_id ? [(int) $teacher->department_id] : [],
+            $teacherCourses->pluck('department_id')->filter()->map(fn ($id) => (int) $id)->all()
+        ))));
+
+        $student = Student::with([
+            'department:id,department_name',
+            'user:id,status,email,profile_image',
+            'role:id,role_name',
+        ])
+            ->where(function ($q) use ($studentId) {
+                $q->where('id', $studentId)
+                  ->orWhere('user_id', $studentId);
+            })
+            ->firstOrFail();
+
+        $inDept = !empty($teacherDeptIds) && in_array((int) $student->department_id, $teacherDeptIds, true);
+        $courseMap = $this->buildCourseToStudentIdsMap($teacherCourseIds);
+        $inCourse = false;
+        foreach ($courseMap as $sIds) {
+            if (in_array((int) $student->id, $sIds, true)) {
+                $inCourse = true;
+                break;
+            }
+        }
+
+        if (!$inDept && !$inCourse) {
+            return response()->json([
+                'message' => 'អ្នកមិនមានសិទ្ធិមើលព័ត៌មានសិស្សនេះទេ',
+            ], 403);
+        }
+        
             $rawImage = $student->profile_image ?: ($student->user?->profile_image ?? null);
             $resolvedImage = $this->optimizeStudentAvatarFast($rawImage, (int) $student->id);
 

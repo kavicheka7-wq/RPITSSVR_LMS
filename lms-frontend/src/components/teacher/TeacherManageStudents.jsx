@@ -150,6 +150,7 @@ const persistStudentsAndAvatarsSafely = (uid, studentsList) => {
   runWhenIdle(() => {
     const avatarMap = getAvatarMapSync();
     let pendingCompressCount = 0;
+    let shouldSaveAvatarMap = false;
 
     const saveAvatarMapToStorage = () => {
       runWhenIdle(() => {
@@ -167,9 +168,12 @@ const persistStudentsAndAvatarsSafely = (uid, studentsList) => {
 
       if (stu.id && rawImg) {
         const existingCached = avatarMap[stu.id];
-        if (!rawImg.startsWith('data:image')) {
-          // ✅ បើជា URL ថ្មី (Cloudflare R2) ឱ្យជំនួសរូបចាស់ភ្លាមៗ
-          avatarMap[stu.id] = rawImg;
+        if (!rawImg.startsWith('data:image') || rawImg.length < 25000) {
+          // ✅ បើជា URL (R2) ឬរូបតូច (< 25KB) ដែលបានប្ដូរថ្មី -> អាប់ដេតភ្លាមៗដោយមិន Loop Save ស្ទួន
+          if (existingCached !== rawImg) {
+            avatarMap[stu.id] = rawImg;
+            shouldSaveAvatarMap = true;
+          }
         } else if (!existingCached || existingCached.length > 25000) {
           pendingCompressCount++;
           compressStudentAvatarAsync(stu.id, rawImg, () => {
@@ -200,7 +204,7 @@ const persistStudentsAndAvatarsSafely = (uid, studentsList) => {
     });
 
     if (pendingCompressCount === 0) {
-      saveAvatarMapToStorage();
+      if (shouldSaveAvatarMap) saveAvatarMapToStorage();
     } else {
       setTimeout(saveAvatarMapToStorage, 400);
     }
@@ -278,38 +282,48 @@ const normalizeShiftKey = (shiftVal) => {
 };
 
 // ✅ អនុគមន៍ស្រង់យកលេខឆ្នាំសិក្សា (1, 2, 3, 4) យ៉ាងជាក់លាក់
+// ✅ អនុគមន៍ស្រង់យកលេខឆ្នាំសិក្សា (1, 2, 3, 4) យ៉ាងជាក់លាក់ (សម្អាត \u200B និងលេខខ្មែរ)
 const detectStudentYearNum = (student) => {
   if (!student) return null;
 
-  const rawBatch = (
+  const normalizeText = (val) =>
+    (val ?? '')
+      .toString()
+      .replace(/[\u200B-\u200D\uFEFF]/g, '')
+      .replace(/[០-៩]/g, (ch) => String('០១២៣៤៥៦៧៨៩'.indexOf(ch)))
+      .toLowerCase()
+      .trim();
+
+  const rawBatch = normalizeText(
     student.batch_year ??
-    student.year ??
-    student.academic_year ??
-    student.student?.batch_year ??
-    student.student?.year ??
-    ''
-  )
-    .toString()
-    .toLowerCase()
-    .trim();
+      student.year ??
+      student.academic_year ??
+      student.study_year ??
+      student.year_level ??
+      student.student?.batch_year ??
+      student.student?.year ??
+      student.student?.academic_year ??
+      student.student_profile?.batch_year ??
+      student.student_profile?.year ??
+      ''
+  );
 
-  if (/ឆ្នាំទី\s*(?:៤|4)|year\s*(?:4|៤)|\by4\b/.test(rawBatch)) return '4';
-  if (/ឆ្នាំទី\s*(?:៣|3)|year\s*(?:3|៣)|\by3\b/.test(rawBatch)) return '3';
-  if (/ឆ្នាំទី\s*(?:២|2)|year\s*(?:2|២)|\by2\b/.test(rawBatch)) return '2';
-  if (/ឆ្នាំទី\s*(?:១|1)|year\s*(?:1|១)|\by1\b/.test(rawBatch)) return '1';
+  let m =
+    rawBatch.match(/ឆ្នាំ\s*(?:ទី)?\s*([1-4])/) ||
+    rawBatch.match(/(?:year|yr)[\s\-_]*([1-4])/) ||
+    rawBatch.match(/(?:^|[\s\-_(])y([1-4])(?:$|[\s\-_)])/) ||
+    rawBatch.match(/\b([1-4])(?:st|nd|rd|th)\b/) ||
+    rawBatch.match(/^([1-4])$/);
+  if (m) return m[1];
 
-  if (rawBatch === '4' || rawBatch === '៤') return '4';
-  if (rawBatch === '3' || rawBatch === '៣') return '3';
-  if (rawBatch === '2' || rawBatch === '២') return '2';
-  if (rawBatch === '1' || rawBatch === '១') return '1';
-
-  const rawCode = (student.student_code ?? student.student?.student_code ?? '')
-    .toString()
-    .toLowerCase();
-  if (/\by4\b|-y4-/.test(rawCode)) return '4';
-  if (/\by3\b|-y3-/.test(rawCode)) return '3';
-  if (/\by2\b|-y2-/.test(rawCode)) return '2';
-  if (/\by1\b|-y1-/.test(rawCode)) return '1';
+  const rawCode = normalizeText(
+    student.student_code ??
+      student.student?.student_code ??
+      student.student_profile?.student_code ??
+      ''
+  );
+  m = rawCode.match(/(?:^|[\s\-_(])y([1-4])(?:$|[\s\-_)])/);
+  if (m) return m[1];
 
   return null;
 };
@@ -355,6 +369,13 @@ const extractStudentCourseIds = (student) => {
         ids.add(String(cid));
     });
   }
+  if (Array.isArray(student.enrolled_courses)) {
+    student.enrolled_courses.forEach((c) => {
+      const cid = c?.id ?? c?.course_id ?? c?.pivot?.course_id ?? c;
+      if (cid !== null && cid !== undefined && typeof cid !== 'object')
+        ids.add(String(cid));
+    });
+  }
   if (Array.isArray(student.enrollments)) {
     student.enrollments.forEach((e) => {
       const cid = e?.course_id ?? e?.course?.id ?? e;
@@ -365,6 +386,21 @@ const extractStudentCourseIds = (student) => {
 
   return Array.from(ids);
 };
+
+// ✅ helper ស្រង់ ID សិស្សដែលអាចផ្គូផ្គងជាមួយ courseMap បានទាំងអស់
+const getStudentCandidateIds = (student) =>
+  [
+    student?.id,
+    student?.user_id,
+    student?.student_id,
+    student?.student?.id,
+    student?.student?.user_id,
+    student?.student_profile?.id,
+    student?.student_profile?.user_id,
+    student?.user?.id,
+  ]
+    .filter((v) => v !== undefined && v !== null && v !== '')
+    .map((v) => String(v));
 
 // ✅ អនុគមន៍ត្រួតពិនិត្យថាតើសិស្សម្នាក់បានចុះឈ្មោះក្នុងមុខវិជ្ជា (courseId) មែនឬអត់
 const isStudentEnrolledInCourse = (student, courseId, courseMap) => {
@@ -377,11 +413,16 @@ const isStudentEnrolledInCourse = (student, courseId, courseMap) => {
   }
 
   const mappedIds = courseMap?.[cid];
-  if (Array.isArray(mappedIds)) {
-    return (
-      mappedIds.includes(Number(student.id)) ||
-      mappedIds.includes(String(student.id))
+  if (Array.isArray(mappedIds) && mappedIds.length > 0) {
+    const candidateStudentIds = getStudentCandidateIds(student);
+    const mappedStrSet = new Set(
+      mappedIds.map((item) =>
+        typeof item === 'object' && item !== null
+          ? String(item.student_id ?? item.user_id ?? item.id ?? '')
+          : String(item)
+      )
     );
+    return candidateStudentIds.some((sid) => mappedStrSet.has(sid));
   }
 
   return false;
@@ -404,11 +445,18 @@ const hasStudentEnrolledAnyTeacherCourse = (student, courses, courseMap) => {
   }
 
   if (courseMap && typeof courseMap === 'object') {
-    return Object.values(courseMap).some(
-      (arr) =>
-        Array.isArray(arr) &&
-        (arr.includes(Number(student.id)) || arr.includes(String(student.id)))
-    );
+    const candidateStudentIds = getStudentCandidateIds(student);
+    return Object.values(courseMap).some((arr) => {
+      if (!Array.isArray(arr) || arr.length === 0) return false;
+      const mappedStrSet = new Set(
+        arr.map((item) =>
+          typeof item === 'object' && item !== null
+            ? String(item.student_id ?? item.user_id ?? item.id ?? '')
+            : String(item)
+        )
+      );
+      return candidateStudentIds.some((sid) => mappedStrSet.has(sid));
+    });
   }
 
   return false;
@@ -468,6 +516,7 @@ const TeacherManageStudents = () => {
   const [searchParams] = useSearchParams();
   const [failedAvatars, setFailedAvatars] = useState({});
   const abortControllerRef = useRef(null);
+  const appliedRouteCourseRef = useRef('');
 
   const initialRouteCourseId =
     searchParams.get('course_id') || location.state?.courseId || '';
@@ -564,17 +613,19 @@ const TeacherManageStudents = () => {
   });
 
   useEffect(() => {
-    if (initialRouteCourseId && students.length > 0) {
-      const cid = String(initialRouteCourseId);
-      setSelectedCourse(cid);
-      const enrolledStudent = students.find((s) =>
-        isStudentEnrolledInCourse(s, cid, courseMap)
-      );
-      const detectedY = detectStudentYearNum(enrolledStudent);
-      if (detectedY) {
-        setSelectedYear(detectedY);
-      }
+    if (!initialRouteCourseId || students.length === 0) return;
+    const cid = String(initialRouteCourseId);
+    if (appliedRouteCourseRef.current === cid) return;
+
+    setSelectedCourse(cid);
+    const enrolledStudent = students.find((s) =>
+      isStudentEnrolledInCourse(s, cid, courseMap)
+    );
+    const detectedY = detectStudentYearNum(enrolledStudent);
+    if (detectedY) {
+      setSelectedYear(detectedY);
     }
+    appliedRouteCourseRef.current = cid;
   }, [initialRouteCourseId, students, courseMap]);
 
   // ============================================================================
@@ -585,6 +636,7 @@ const TeacherManageStudents = () => {
       .map((s) =>
         [
           s.id,
+          s.user_id,
           s.student_code,
           s.first_name,
           s.last_name,
@@ -645,7 +697,7 @@ const TeacherManageStudents = () => {
         MEMORY_CACHE.students.length > 0 &&
         Array.isArray(MEMORY_CACHE.courses) &&
         MEMORY_CACHE.courseMap &&
-        now - MEMORY_CACHE.lastFetchedAt < 2000
+        now - MEMORY_CACHE.lastFetchedAt < 10000
       ) {
         return;
       }
@@ -659,6 +711,7 @@ const TeacherManageStudents = () => {
       api
         .get('/teacher/students', { signal: controller.signal })
         .then((stdRes) => {
+          if (controller.signal.aborted || stdRes.data?.error_debug) return;
           const rawStd = stdRes.data?.data ?? stdRes.data ?? [];
           const latestStudents = Array.isArray(rawStd)
             ? rawStd
@@ -711,6 +764,7 @@ const TeacherManageStudents = () => {
       api
         .get('/teacher/courses', { signal: controller.signal })
         .then((crsRes) => {
+          if (controller.signal.aborted || crsRes.data?.error_debug) return;
           const rawCrs = crsRes.data?.data ?? crsRes.data ?? [];
           const latestCourses = Array.isArray(rawCrs)
             ? rawCrs
@@ -748,7 +802,7 @@ const TeacherManageStudents = () => {
     const handleVisibilityOrFocus = () => {
       if (
         document.visibilityState === 'visible' &&
-        Date.now() - MEMORY_CACHE.lastFetchedAt > 2000
+        Date.now() - MEMORY_CACHE.lastFetchedAt > 5000
       ) {
         fetchStudentsAndCourses(true);
       }
@@ -758,7 +812,7 @@ const TeacherManageStudents = () => {
       if (document.visibilityState === 'visible') {
         fetchStudentsAndCourses(true);
       }
-    }, 10000);
+    }, 60000);
 
     window.addEventListener('focus', handleVisibilityOrFocus);
     document.addEventListener('visibilitychange', handleVisibilityOrFocus);
@@ -822,29 +876,49 @@ const TeacherManageStudents = () => {
         }
       });
 
-      let sortedYears = Object.keys(yearFreq).sort();
+      const backendYears = Array.isArray(course.enrolled_years)
+        ? course.enrolled_years
+            .map((y) => String(y))
+            .filter((y) => ['1', '2', '3', '4'].includes(y))
+        : [];
 
-      if (sortedYears.length === 0) {
-        const fromCourseText = detectStudentYearNum({
-          batch_year: `${course.course_name || ''} ${course.description || ''} ${course.year || ''}`,
-        });
-        if (fromCourseText) sortedYears = [fromCourseText];
+      let sortedYears =
+        Object.keys(yearFreq).length > 0
+          ? Object.keys(yearFreq).sort()
+          : Array.from(new Set(backendYears)).sort();
+
+      // ✅ ទី១៖ ដាក់អាទិភាពលើឆ្នាំសិស្សដែលចុះឈ្មោះពិតប្រាកដមុនគេ
+      let primaryYear = null;
+      if (Object.keys(yearFreq).length > 0) {
+        primaryYear = sortedYears.reduce((a, b) =>
+          (yearFreq[a] || 0) >= (yearFreq[b] || 0) ? a : b
+        );
+      } else if (
+        course.primary_year &&
+        ['1', '2', '3', '4'].includes(String(course.primary_year))
+      ) {
+        primaryYear = String(course.primary_year);
+      } else if (sortedYears.length > 0) {
+        primaryYear = sortedYears[0];
       }
 
-      let primaryYear = 'other';
-      if (sortedYears.length === 1) {
-        primaryYear = sortedYears[0];
-      } else if (sortedYears.length > 1) {
-        primaryYear = sortedYears.reduce((a, b) =>
-          yearFreq[a] >= yearFreq[b] ? a : b
-        );
+      // ✅ ទី២៖ បើមិនទាន់មានសិស្សចុះឈ្មោះទេ ទើបឆែកលេខឆ្នាំពីឈ្មោះ ឬកូដមុខវិជ្ជា (មិនឆែក description)
+      if (!primaryYear) {
+        const fromCourseText = detectStudentYearNum({
+          batch_year: `${course.year || ''} ${course.course_code || ''} ${course.course_name || ''}`,
+        });
+        if (fromCourseText) {
+          primaryYear = fromCourseText;
+          sortedYears = [fromCourseText];
+        }
       }
 
       return {
         ...course,
         enrolledCount: enrolledList.length,
+        enrolledYears: sortedYears,
         yearsInCourse: sortedYears,
-        primaryYear,
+        primaryYear: primaryYear ? String(primaryYear) : 'other',
       };
     });
   }, [courses, students, courseMap]);
@@ -857,7 +931,8 @@ const TeacherManageStudents = () => {
       (s) => detectStudentYearNum(s) === targetYear
     );
 
-    const matched = enrichedCourses.filter(
+    // ✅ បង្ហាញតែមុខវិជ្ជាដែលត្រូវនឹងឆ្នាំនេះពិតប្រាកដ (ឈប់ទាញមុខវិជ្ជាឆ្នាំផ្សេងមកលាយឡំ)
+    return enrichedCourses.filter(
       (course) =>
         studentsInThisYear.some((s) =>
           isStudentEnrolledInCourse(s, course.id, courseMap)
@@ -865,8 +940,6 @@ const TeacherManageStudents = () => {
         (Array.isArray(course.yearsInCourse) &&
           course.yearsInCourse.includes(targetYear))
     );
-
-    return matched.length > 0 ? matched : enrichedCourses;
   }, [enrichedCourses, students, courseMap, selectedYear]);
 
   const handleSelectYearCard = (yearKey) => {
