@@ -41,6 +41,7 @@ class TeacherController extends Controller
     private static array $columnCache = [];
     private static bool $assignmentSchemaChecked = false;
     private static bool $questionSchemaChecked = false;
+    private static bool $gradeSchemaChecked = false;
 
     /**
      * ✅ ឆែកជួរឈរ Database តាម Cache ២៤ ម៉ោង (មិនរត់ Query ឆែក Schema គ្រប់ Request ទេ)
@@ -114,6 +115,30 @@ class TeacherController extends Controller
         });
 
         self::$questionSchemaChecked = true;
+    }
+
+    /**
+     * ✅ ធានាថាតារាង grades មានជួរឈរ exam_score (35%) តែ ១ ដងគត់ (ហៅមុន DB::transaction)
+     */
+    private function ensureGradeExamScoreColumnOnce(): void
+    {
+        if (self::$gradeSchemaChecked) {
+            return;
+        }
+
+        Cache::rememberForever('lms_grades_exam_score_col_ready_v1', function () {
+            try {
+                if (Schema::hasTable('grades') && !Schema::hasColumn('grades', 'exam_score')) {
+                    DB::statement('ALTER TABLE grades ADD COLUMN exam_score DECIMAL(8,2) NULL');
+                    Cache::forget('lms_col_exists_v1_grades_exam_score');
+                    unset(self::$columnCache['grades.exam_score']);
+                }
+            } catch (\Throwable $e) {
+            }
+            return true;
+        });
+
+        self::$gradeSchemaChecked = true;
     }
 
     private function resolveCurrentTeacher(): ?Teacher
@@ -918,18 +943,21 @@ class TeacherController extends Controller
         ]);
     }
 
-    // --- Score Management ---
+   // --- Score Management ---
     public function getScores($courseId)
     {
         try {
             $course = $this->findAuthorizedCourse($courseId);
+            $this->ensureGradeExamScoreColumnOnce();
 
             $students = $course->students()
                 ->select('users.id', 'users.first_name', 'users.last_name', 'users.email', 'users.gender')
                 ->where(function ($q) {
                     $q->whereNull('enrollments.status')
-                      ->orWhere('enrollments.status', 'active')
-                      ->orWhere('enrollments.status', '');
+                      ->orWhere('enrollments.status', '')
+                      ->orWhereNotIn(DB::raw('LOWER(TRIM(enrollments.status))'), [
+                          'inactive', 'dropped', 'cancelled', 'canceled', 'withdrawn', 'rejected',
+                      ]);
                 })
                 ->get();
 
@@ -982,12 +1010,15 @@ class TeacherController extends Controller
                 : collect();
 
             $userIds = $students->pluck('id')->toArray();
-            $studentProfilesByUserId = !empty($userIds)
+            $profiles = !empty($userIds)
                 ? Student::select('id', 'user_id', 'student_code', 'first_name', 'last_name', 'email', 'gender', 'batch_year', 'study_shift')
                     ->whereIn('user_id', $userIds)
+                    ->orWhereIn('id', $userIds)
                     ->get()
-                    ->keyBy('user_id')
                 : collect();
+
+            $studentProfilesByUserId = $profiles->whereNotNull('user_id')->keyBy('user_id');
+            $studentProfilesById = $profiles->keyBy('id');
 
             $result = $students->map(function ($student) use (
                 $grades,
@@ -996,21 +1027,26 @@ class TeacherController extends Controller
                 $quizzes,
                 $allSubmissions,
                 $allAttempts,
-                $studentProfilesByUserId
+                $studentProfilesByUserId,
+                $studentProfilesById
             ) {
                 $grade = $grades->get($student->id);
 
+                // ✅ គិតពិន្ទុកិច្ចការស្វ័យប្រវត្តិតាម assignment_id (យកពិន្ទុខ្ពស់បំផុត មិនបូកស្ទួន)
                 $autoAssignmentScore = null;
                 $studentSubmissions = $allSubmissions->get($student->id, collect());
                 if ($studentSubmissions->count() > 0 && $assignments->count() > 0) {
+                    $subsByAssign = $studentSubmissions->groupBy('assignment_id');
                     $totalEarned = 0;
                     $totalMax = 0;
-                    foreach ($studentSubmissions as $sub) {
-                        $assign = $assignments->firstWhere('id', $sub->assignment_id);
-                        $maxScore = $assign ? ($assign->total_score ?? 20) : 20;
-                        if ($maxScore > 0) {
-                            $totalEarned += $sub->score;
-                            $totalMax += $maxScore;
+                    foreach ($assignments as $assign) {
+                        $subsForAssign = $subsByAssign->get($assign->id, collect());
+                        if ($subsForAssign->isNotEmpty()) {
+                            $maxScore = (float) ($assign->total_score ?? 20);
+                            if ($maxScore > 0) {
+                                $totalEarned += (float) $subsForAssign->max('score');
+                                $totalMax += $maxScore;
+                            }
                         }
                     }
                     if ($totalMax > 0) {
@@ -1026,8 +1062,8 @@ class TeacherController extends Controller
                     foreach ($quizzes as $quiz) {
                         $attemptsForQuiz = $studentAttempts->where('quiz_id', $quiz->id);
                         if ($attemptsForQuiz->count() > 0) {
-                            $bestAttemptScore = $attemptsForQuiz->max('score');
-                            $maxMark = $quiz->total_mark ?? 20;
+                            $bestAttemptScore = (float) $attemptsForQuiz->max('score');
+                            $maxMark = (float) ($quiz->total_mark ?? 20);
                             if ($maxMark > 0) {
                                 $totalEarned += $bestAttemptScore;
                                 $totalMax += $maxMark;
@@ -1046,7 +1082,7 @@ class TeacherController extends Controller
                 $finalScore = $grade && $grade->final_score !== null ? $grade->final_score : null;
                 $gradeLetter = $grade && $grade->grade_letter ? $grade->grade_letter : null;
 
-                $studentProfile = $studentProfilesByUserId->get($student->id);
+                $studentProfile = $studentProfilesByUserId->get($student->id) ?? $studentProfilesById->get($student->id);
                 $studentCode = $studentProfile && $studentProfile->student_code
                     ? $studentProfile->student_code
                     : ('STU' . str_pad((string) $student->id, 3, '0', STR_PAD_LEFT));
@@ -1108,8 +1144,8 @@ class TeacherController extends Controller
     {
         try {
             $validated = $request->validate([
-                'scores' => 'required|array',
-                'scores.*.student_id' => 'required|exists:users,id',
+                'scores' => 'required|array|min:1',
+                'scores.*.student_id' => 'required|integer',
                 'scores.*.course_id' => 'required|exists:courses,id',
                 'scores.*.assignment_score' => 'nullable|numeric|min:0|max:100',
                 'scores.*.quiz_score' => 'nullable|numeric|min:0|max:100',
@@ -1128,9 +1164,49 @@ class TeacherController extends Controller
                 $this->findAuthorizedCourse($cid);
             }
 
-           $hasExamScoreColumn = $this->hasColumnCached('grades', 'exam_score');
-            DB::transaction(function () use ($validated, $hasExamScoreColumn) {
+            $this->ensureGradeExamScoreColumnOnce();
+            $hasExamScoreColumn = $this->hasColumnCached('grades', 'exam_score');
+            $isExamScoreFillable = in_array('exam_score', (new Grade())->getFillable(), true);
+
+            // ✅ បម្លែង student_id ឱ្យចំ users.id (ការពារករណីផ្ញើមកជា students.id)
+            $rawStudentIds = collect($validated['scores'])
+                ->pluck('student_id')
+                ->map(fn ($id) => (int) $id)
+                ->unique()
+                ->values()
+                ->all();
+
+            $matchedStudents = !empty($rawStudentIds)
+                ? Student::select('id', 'user_id')
+                    ->whereIn('id', $rawStudentIds)
+                    ->orWhereIn('user_id', $rawStudentIds)
+                    ->get()
+                : collect();
+
+            $studentsById = $matchedStudents->keyBy('id');
+            $studentsByUserId = $matchedStudents->whereNotNull('user_id')->keyBy('user_id');
+
+            DB::transaction(function () use (
+                $validated,
+                $uniqueCourseIds,
+                $hasExamScoreColumn,
+                $isExamScoreFillable,
+                $studentsById,
+                $studentsByUserId
+            ) {
+                // ✅ ទាញពិន្ទុចាស់ទាំងអស់តែ ១ Query មុន Loop (កាត់បន្ថយ N+1 Queries ពាក់កណ្ដាល)
+                $existingGrades = Grade::whereIn('course_id', $uniqueCourseIds->all())
+                    ->get()
+                    ->keyBy(fn ($g) => $g->course_id . '_' . $g->student_id);
+
                 foreach ($validated['scores'] as $scoreData) {
+                    $rawId = (int) $scoreData['student_id'];
+                    $stuRecord = $studentsByUserId->get($rawId) ?? $studentsById->get($rawId);
+                    $resolvedUserId = ($stuRecord && !empty($stuRecord->user_id))
+                        ? (int) $stuRecord->user_id
+                        : $rawId;
+
+                    $courseId = (int) $scoreData['course_id'];
                     $updatePayload = [
                         'assignment_score' => $scoreData['assignment_score'] ?? null,
                         'quiz_score' => $scoreData['quiz_score'] ?? null,
@@ -1139,17 +1215,31 @@ class TeacherController extends Controller
                         'grade_letter' => $scoreData['grade_letter'] ?? null,
                     ];
 
-                    if ($hasExamScoreColumn && array_key_exists('exam_score', $scoreData)) {
+                    $hasExamKey = $hasExamScoreColumn && array_key_exists('exam_score', $scoreData);
+                    if ($hasExamKey && $isExamScoreFillable) {
                         $updatePayload['exam_score'] = $scoreData['exam_score'];
                     }
 
-                    Grade::updateOrCreate(
-                        [
-                            'student_id' => $scoreData['student_id'],
-                            'course_id' => $scoreData['course_id'],
-                        ],
-                        $updatePayload
-                    );
+                    $mapKey = $courseId . '_' . $resolvedUserId;
+                    $existing = $existingGrades->get($mapKey);
+
+                    if ($existing) {
+                        $existing->update($updatePayload);
+                        $gradeRecord = $existing;
+                    } else {
+                        $gradeRecord = Grade::create(array_merge([
+                            'student_id' => $resolvedUserId,
+                            'course_id' => $courseId,
+                        ], $updatePayload));
+                        $existingGrades->put($mapKey, $gradeRecord);
+                    }
+
+                    // ✅ ធានាការរក្សាទុក exam_score ទោះបី Grade::$fillable មិនទាន់បានបន្ថែម 'exam_score' ក៏ដោយ
+                    if ($hasExamKey && !$isExamScoreFillable) {
+                        DB::table('grades')
+                            ->where('id', $gradeRecord->id)
+                            ->update(['exam_score' => $scoreData['exam_score']]);
+                    }
                 }
             });
 
@@ -1159,6 +1249,11 @@ class TeacherController extends Controller
             return response()->json([
                 'message' => 'បានរក្សាទុកពិន្ទុដោយជោគជ័យ',
             ]);
+        } catch (ValidationException $e) {
+            return response()->json([
+                'message' => 'សូមពិនិត្យទិន្នន័យពិន្ទុដែលបានបញ្ចូល',
+                'errors' => $e->errors(),
+            ], 422);
         } catch (\Throwable $e) {
             Log::error('Teacher updateScores error: ' . $e->getMessage());
             return response()->json([
@@ -1171,7 +1266,7 @@ class TeacherController extends Controller
     {
         try {
             $validated = $request->validate([
-                'student_id' => 'required|exists:users,id',
+                'student_id' => 'required|integer',
                 'course_id' => 'required|exists:courses,id',
                 'assignment_score' => 'nullable|numeric|min:0|max:100',
                 'quiz_score' => 'nullable|numeric|min:0|max:100',
@@ -1182,6 +1277,20 @@ class TeacherController extends Controller
             ]);
 
             $this->findAuthorizedCourse($validated['course_id']);
+            $this->ensureGradeExamScoreColumnOnce();
+
+            $rawStudentId = (int) $validated['student_id'];
+            $studentProfile = Student::select('id', 'user_id')
+                ->where('user_id', $rawStudentId)
+                ->orWhere('id', $rawStudentId)
+                ->first();
+            $resolvedUserId = ($studentProfile && !empty($studentProfile->user_id))
+                ? (int) $studentProfile->user_id
+                : $rawStudentId;
+
+            $hasExamScoreColumn = $this->hasColumnCached('grades', 'exam_score');
+            $isExamScoreFillable = in_array('exam_score', (new Grade())->getFillable(), true);
+            $hasExamKey = $hasExamScoreColumn && array_key_exists('exam_score', $validated);
 
             $updatePayload = [
                 'assignment_score' => $validated['assignment_score'] ?? null,
@@ -1191,17 +1300,24 @@ class TeacherController extends Controller
                 'grade_letter' => $validated['grade_letter'] ?? null,
             ];
 
-           if ($this->hasColumnCached('grades', 'exam_score') && array_key_exists('exam_score', $validated)) {
+            if ($hasExamKey && $isExamScoreFillable) {
                 $updatePayload['exam_score'] = $validated['exam_score'];
             }
 
             $grade = Grade::updateOrCreate(
                 [
-                    'student_id' => $validated['student_id'],
-                    'course_id' => $validated['course_id'],
+                    'student_id' => $resolvedUserId,
+                    'course_id' => (int) $validated['course_id'],
                 ],
                 $updatePayload
             );
+
+            if ($hasExamKey && !$isExamScoreFillable) {
+                DB::table('grades')
+                    ->where('id', $grade->id)
+                    ->update(['exam_score' => $validated['exam_score']]);
+                $grade->exam_score = $validated['exam_score'];
+            }
 
             Cache::forget('admin_overview_report');
             $this->clearTeacherDashboardCache();
@@ -1210,6 +1326,11 @@ class TeacherController extends Controller
                 'grade' => $grade,
                 'message' => 'បានរក្សាទុកពិន្ទុដោយជោគជ័យ',
             ], 201);
+        } catch (ValidationException $e) {
+            return response()->json([
+                'message' => 'សូមពិនិត្យទិន្នន័យពិន្ទុដែលបានបញ្ចូល',
+                'errors' => $e->errors(),
+            ], 422);
         } catch (\Throwable $e) {
             Log::error('Teacher storeGrade error: ' . $e->getMessage());
             return response()->json([

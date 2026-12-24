@@ -166,6 +166,7 @@ const persistStudentsAndAvatarsSafely = (uid, studentsList) => {
   runWhenIdle(() => {
     const avatarMap = getAvatarMapSync();
     let pendingCompressCount = 0;
+    let shouldSaveAvatarMap = false;
 
     const saveAvatarMapToStorage = () => {
       runWhenIdle(() => {
@@ -183,11 +184,11 @@ const persistStudentsAndAvatarsSafely = (uid, studentsList) => {
 
       if (stu.id && rawImg) {
         const existingCached = avatarMap[stu.id];
-        if (!rawImg.startsWith('data:image')) {
-          // ✅ បើជា URL ថ្មី (Cloudflare R2) ឱ្យជំនួសរូបចាស់ភ្លាមៗ
-          avatarMap[stu.id] = rawImg;
-          if (stu.user_id) {
-            avatarMap[stu.user_id] = rawImg;
+        if (!rawImg.startsWith('data:image') || rawImg.length < 25000) {
+          if (existingCached !== rawImg) {
+            avatarMap[stu.id] = rawImg;
+            if (stu.user_id) avatarMap[stu.user_id] = rawImg;
+            shouldSaveAvatarMap = true;
           }
         } else if (!existingCached || existingCached.length > 25000) {
           pendingCompressCount++;
@@ -222,7 +223,7 @@ const persistStudentsAndAvatarsSafely = (uid, studentsList) => {
     });
 
     if (pendingCompressCount === 0) {
-      saveAvatarMapToStorage();
+      if (shouldSaveAvatarMap) saveAvatarMapToStorage();
     } else {
       setTimeout(saveAvatarMapToStorage, 400);
     }
@@ -242,6 +243,7 @@ const persistCourseScoresSafely = (uid, courseId, scoresList) => {
 
   runWhenIdle(() => {
     const avatarMap = getAvatarMapSync();
+    let shouldSaveAvatarMap = false;
 
     const slimScores = scoresList.map((row) => {
       if (!row || typeof row !== 'object') return row;
@@ -253,10 +255,12 @@ const persistCourseScoresSafely = (uid, courseId, scoresList) => {
       const recId = row.student_record_id || row.id;
       if (recId && rawImg) {
         const existingCached = avatarMap[recId];
-        if (!rawImg.startsWith('data:image')) {
-          // ✅ បើជា URL ថ្មី (Cloudflare R2) ឱ្យជំនួសរូបចាស់ភ្លាមៗ
-          avatarMap[recId] = rawImg;
-          if (row.student_id) avatarMap[row.student_id] = rawImg;
+        if (!rawImg.startsWith('data:image') || rawImg.length < 25000) {
+          if (existingCached !== rawImg) {
+            avatarMap[recId] = rawImg;
+            if (row.student_id) avatarMap[row.student_id] = rawImg;
+            shouldSaveAvatarMap = true;
+          }
         } else if (!existingCached || existingCached.length > 25000) {
           compressStudentAvatarAsync(recId, rawImg, (_, compressed) => {
             if (row.student_id) avatarMap[row.student_id] = compressed;
@@ -278,6 +282,14 @@ const persistCourseScoresSafely = (uid, courseId, scoresList) => {
       }
       return copy;
     });
+
+    if (shouldSaveAvatarMap) {
+      try {
+        const avatarStr = JSON.stringify(avatarMap);
+        sessionStorage.setItem(CACHE_KEY_STUDENT_AVATARS, avatarStr);
+        localStorage.setItem(CACHE_KEY_STUDENT_AVATARS, avatarStr);
+      } catch {}
+    }
 
     try {
       const str = JSON.stringify(slimScores);
@@ -379,35 +391,44 @@ const toRaw100Score = (weightedVal, maxWeight) => {
 const detectStudentYearNum = (student) => {
   if (!student) return null;
 
-  const rawBatch = (
+  const normalizeText = (val) =>
+    (val ?? '')
+      .toString()
+      .replace(/[\u200B-\u200D\uFEFF]/g, '')
+      .replace(/[០-៩]/g, (ch) => String('០១២៣៤៥៦៧៨៩'.indexOf(ch)))
+      .toLowerCase()
+      .trim();
+
+  const rawBatch = normalizeText(
     student.batch_year ??
-    student.year ??
-    student.academic_year ??
-    student.student?.batch_year ??
-    student.student?.year ??
-    ''
-  )
-    .toString()
-    .toLowerCase()
-    .trim();
+      student.year ??
+      student.academic_year ??
+      student.study_year ??
+      student.year_level ??
+      student.student?.batch_year ??
+      student.student?.year ??
+      student.student?.academic_year ??
+      student.student_profile?.batch_year ??
+      student.student_profile?.year ??
+      ''
+  );
 
-  if (/ឆ្នាំទី\s*(?:៤|4)|year\s*(?:4|៤)|\by4\b/.test(rawBatch)) return '4';
-  if (/ឆ្នាំទី\s*(?:៣|3)|year\s*(?:3|៣)|\by3\b/.test(rawBatch)) return '3';
-  if (/ឆ្នាំទី\s*(?:២|2)|year\s*(?:2|២)|\by2\b/.test(rawBatch)) return '2';
-  if (/ឆ្នាំទី\s*(?:១|1)|year\s*(?:1|១)|\by1\b/.test(rawBatch)) return '1';
+  let m =
+    rawBatch.match(/ឆ្នាំ\s*(?:ទី)?\s*([1-4])/) ||
+    rawBatch.match(/(?:year|yr)[\s\-_]*([1-4])/) ||
+    rawBatch.match(/(?:^|[\s\-_(])y([1-4])(?:$|[\s\-_)])/) ||
+    rawBatch.match(/\b([1-4])(?:st|nd|rd|th)\b/) ||
+    rawBatch.match(/^([1-4])$/);
+  if (m) return m[1];
 
-  if (rawBatch === '4' || rawBatch === '៤') return '4';
-  if (rawBatch === '3' || rawBatch === '៣') return '3';
-  if (rawBatch === '2' || rawBatch === '២') return '2';
-  if (rawBatch === '1' || rawBatch === '១') return '1';
-
-  const rawCode = (student.student_code ?? student.student?.student_code ?? '')
-    .toString()
-    .toLowerCase();
-  if (/\by4\b|-y4-/.test(rawCode)) return '4';
-  if (/\by3\b|-y3-/.test(rawCode)) return '3';
-  if (/\by2\b|-y2-/.test(rawCode)) return '2';
-  if (/\by1\b|-y1-/.test(rawCode)) return '1';
+  const rawCode = normalizeText(
+    student.student_code ??
+      student.student?.student_code ??
+      student.student_profile?.student_code ??
+      ''
+  );
+  m = rawCode.match(/(?:^|[\s\-_(])y([1-4])(?:$|[\s\-_)])/);
+  if (m) return m[1];
 
   return null;
 };
@@ -500,6 +521,12 @@ const extractStudentCourseIds = (student) => {
       if (cid != null && typeof cid !== 'object') ids.add(String(cid));
     });
   }
+  if (Array.isArray(student.enrolled_courses)) {
+    student.enrolled_courses.forEach((c) => {
+      const cid = c?.id ?? c?.course_id ?? c?.pivot?.course_id ?? c;
+      if (cid != null && typeof cid !== 'object') ids.add(String(cid));
+    });
+  }
   if (Array.isArray(student.enrollments)) {
     student.enrollments.forEach((e) => {
       const cid = e?.course_id ?? e?.course?.id ?? e;
@@ -509,7 +536,21 @@ const extractStudentCourseIds = (student) => {
   return Array.from(ids);
 };
 
-// ✅ អនុគមន៍ត្រួតពិនិត្យថាតើសិស្សម្នាក់បានចុះឈ្មោះក្នុងមុខវិជ្ជាជាក់លាក់ (courseId) មែនឬអត់
+const getStudentCandidateIds = (student) =>
+  [
+    student?.student_record_id,
+    student?.id,
+    student?.user_id,
+    student?.student_id,
+    student?.student?.id,
+    student?.student?.user_id,
+    student?.student_profile?.id,
+    student?.student_profile?.user_id,
+    student?.user?.id,
+  ]
+    .filter((v) => v !== undefined && v !== null && v !== '')
+    .map((v) => String(v));
+
 const isStudentEnrolledInCourse = (student, courseId, courseMap) => {
   if (!student || !courseId) return false;
   const cid = String(courseId);
@@ -520,20 +561,21 @@ const isStudentEnrolledInCourse = (student, courseId, courseMap) => {
   }
 
   const mappedIds = courseMap?.[cid];
-  if (Array.isArray(mappedIds)) {
-    const recId = student.student_record_id || student.id;
-    return (
-      mappedIds.includes(Number(recId)) ||
-      mappedIds.includes(String(recId)) ||
-      mappedIds.includes(Number(student.id)) ||
-      mappedIds.includes(String(student.id))
+  if (Array.isArray(mappedIds) && mappedIds.length > 0) {
+    const candidateIds = getStudentCandidateIds(student);
+    const mappedStrSet = new Set(
+      mappedIds.map((item) =>
+        typeof item === 'object' && item !== null
+          ? String(item.student_id ?? item.user_id ?? item.id ?? '')
+          : String(item)
+      )
     );
+    return candidateIds.some((sid) => mappedStrSet.has(sid));
   }
 
   return false;
 };
 
-// ✅ អនុគមន៍ត្រួតពិនិត្យថាតើសិស្សម្នាក់បានចុះឈ្មោះរៀនយ៉ាងតិច ១ មុខវិជ្ជារបស់គ្រូដែលបាន Login ហើយឬនៅ
 const isStudentEnrolledInAnyTeacherCourse = (student, courseMap) => {
   if (!student) return false;
   if (typeof student.is_enrolled_with_teacher === 'boolean') {
@@ -543,15 +585,18 @@ const isStudentEnrolledInAnyTeacherCourse = (student, courseMap) => {
   if (directCourseIds.length > 0) return true;
 
   if (courseMap && typeof courseMap === 'object') {
-    const recId = student.student_record_id || student.id;
-    return Object.values(courseMap).some(
-      (arr) =>
-        Array.isArray(arr) &&
-        (arr.includes(Number(recId)) ||
-          arr.includes(String(recId)) ||
-          arr.includes(Number(student.id)) ||
-          arr.includes(String(student.id)))
-    );
+    const candidateIds = getStudentCandidateIds(student);
+    return Object.values(courseMap).some((arr) => {
+      if (!Array.isArray(arr) || arr.length === 0) return false;
+      const mappedStrSet = new Set(
+        arr.map((item) =>
+          typeof item === 'object' && item !== null
+            ? String(item.student_id ?? item.user_id ?? item.id ?? '')
+            : String(item)
+        )
+      );
+      return candidateIds.some((sid) => mappedStrSet.has(sid));
+    });
   }
   return false;
 };
@@ -1015,11 +1060,21 @@ const TeacherManageGrades = () => {
 
   const [searchTerm, setSearchTerm] = useState('');
   const [savingRowId, setSavingRowId] = useState(null);
-  const [savingAll, setSavingAll] = useState(false);
+ const [savingAll, setSavingAll] = useState(false);
+  const [saveError, setSaveError] = useState('');
+  const [savedRowId, setSavedRowId] = useState(null);
+  const [savedAllFlash, setSavedAllFlash] = useState(false);
   const abortControllerRef = useRef(null);
   const masterAbortControllerRef = useRef(null);
+  const appliedRouteCourseRef = useRef('');
   const dirtyStudentIdsRef = useRef(new Set());
   const isSavingRef = useRef(false);
+  const pendingBgSyncRef = useRef(0);
+  const studentScoresRef = useRef(studentScores);
+
+  useEffect(() => {
+    studentScoresRef.current = studentScores;
+  }, [studentScores]);
 
   useEffect(() => {
     isSavingRef.current = Boolean(savingRowId !== null || savingAll);
@@ -1100,7 +1155,7 @@ const TeacherManageGrades = () => {
     return counts;
   }, [allStudents]);
 
-  // ✅ ២. គណនាព័ត៌មានមុខវិជ្ជានីមួយៗ
+  // ✅ ២. គណនាព័ត៌មានមុខវិជ្ជានីមួយៗ និងឆ្នាំសិក្សាពិតប្រាកដ (អាន enrolled_years ពី Backend)
   const enrichedCourses = useMemo(() => {
     if (!Array.isArray(courses)) return [];
 
@@ -1110,14 +1165,57 @@ const TeacherManageGrades = () => {
         isStudentEnrolledInCourse(s, cid, courseMap)
       );
 
+      const yearFreq = {};
+      enrolledList.forEach((s) => {
+        const y = detectStudentYearNum(s);
+        if (y) yearFreq[y] = (yearFreq[y] || 0) + 1;
+      });
+
+      const backendYears = Array.isArray(course.enrolled_years)
+        ? course.enrolled_years
+            .map((y) => String(y))
+            .filter((y) => ['1', '2', '3', '4'].includes(y))
+        : [];
+
+      let sortedYears =
+        Object.keys(yearFreq).length > 0
+          ? Object.keys(yearFreq).sort()
+          : Array.from(new Set(backendYears)).sort();
+
+      let primaryYear = null;
+      if (Object.keys(yearFreq).length > 0) {
+        primaryYear = sortedYears.reduce((a, b) =>
+          (yearFreq[a] || 0) >= (yearFreq[b] || 0) ? a : b
+        );
+      } else if (
+        course.primary_year &&
+        ['1', '2', '3', '4'].includes(String(course.primary_year))
+      ) {
+        primaryYear = String(course.primary_year);
+      } else if (sortedYears.length > 0) {
+        primaryYear = sortedYears[0];
+      }
+
+      if (!primaryYear) {
+        const fromCourseText = detectStudentYearNum({
+          batch_year: `${course.year || ''} ${course.course_code || ''} ${course.course_name || ''}`,
+        });
+        if (fromCourseText) {
+          primaryYear = fromCourseText;
+          sortedYears = [fromCourseText];
+        }
+      }
+
       return {
         ...course,
         enrolledCount: enrolledList.length,
+        enrolledYears: sortedYears,
+        primaryYear: primaryYear ? String(primaryYear) : null,
       };
     });
   }, [courses, allStudents, courseMap]);
 
-  // ✅ ៣. ច្រោះមុខវិជ្ជាសម្រាប់បង្ហាញក្នុង Dropdown តាមឆ្នាំសិក្សា
+  // ✅ ៣. ច្រោះមុខវិជ្ជាតាមឆ្នាំសិក្សាពិតប្រាកដ (ឈប់ទាញមុខវិជ្ជាឆ្នាំផ្សេងមកលាយឡំ)
   const visibleCoursesForSelectedYear = useMemo(() => {
     if (selectedYear === 'all' || !selectedYear) return [];
     const targetYear = String(selectedYear);
@@ -1126,28 +1224,31 @@ const TeacherManageGrades = () => {
       (s) => detectStudentYearNum(s) === targetYear
     );
 
-    const matched = enrichedCourses.filter((course) =>
-      studentsInThisYear.some((s) =>
-        isStudentEnrolledInCourse(s, course.id, courseMap)
-      )
+    return enrichedCourses.filter(
+      (course) =>
+        studentsInThisYear.some((s) =>
+          isStudentEnrolledInCourse(s, course.id, courseMap)
+        ) ||
+        (Array.isArray(course.enrolledYears) &&
+          course.enrolledYears.includes(targetYear))
     );
-
-    return matched.length > 0 ? matched : enrichedCourses;
   }, [enrichedCourses, allStudents, courseMap, selectedYear]);
 
-  // បើគ្រូចុចចូលតាមផ្លូវកាត់ដែលមាន course_id ឱ្យចាប់យកកាតឆ្នាំសិក្សារបស់មុខវិជ្ជានោះដោយស្វ័យប្រវត្តិ
+  // បើគ្រូចុចចូលតាមផ្លូវកាត់ដែលមាន course_id ឱ្យចាប់យកកាតឆ្នាំសិក្សាម្ដងដំបូងប៉ុណ្ណោះ
   useEffect(() => {
-    if (initialRouteCourseId && allStudents.length > 0) {
-      const cid = String(initialRouteCourseId);
-      setSelectedCourse(cid);
-      const enrolledStudent = allStudents.find((s) =>
-        isStudentEnrolledInCourse(s, cid, courseMap)
-      );
-      const detectedY = detectStudentYearNum(enrolledStudent);
-      if (detectedY) {
-        setSelectedYear(detectedY);
-      }
+    if (!initialRouteCourseId || allStudents.length === 0) return;
+    const cid = String(initialRouteCourseId);
+    if (appliedRouteCourseRef.current === cid) return;
+
+    setSelectedCourse(cid);
+    const enrolledStudent = allStudents.find((s) =>
+      isStudentEnrolledInCourse(s, cid, courseMap)
+    );
+    const detectedY = detectStudentYearNum(enrolledStudent);
+    if (detectedY) {
+      setSelectedYear(detectedY);
     }
+    appliedRouteCourseRef.current = cid;
   }, [initialRouteCourseId, allStudents, courseMap]);
 
   const handleSelectYearCard = (yearKey) => {
@@ -1226,18 +1327,23 @@ const TeacherManageGrades = () => {
       .join('|');
   }, []);
 
-  const fetchScoresInBackground = useCallback(
+ const fetchScoresInBackground = useCallback(
     async (yearKey, courseId, forceRefresh = false) => {
-      if (!courseId || dirtyStudentIdsRef.current.size > 0 || isSavingRef.current) {
+      if (
+        !courseId ||
+        dirtyStudentIdsRef.current.size > 0 ||
+        isSavingRef.current ||
+        pendingBgSyncRef.current > 0
+      ) {
         return;
       }
       const cid = String(courseId);
 
-      // ✅ Cache TTL 2 វិនាទី
+      // ✅ Cache TTL 10 វិនាទី
       if (
         !forceRefresh &&
         GRADES_MEM_CACHE.scoresByCourse[cid] &&
-        Date.now() - (GRADES_MEM_CACHE.lastSyncedScoresAt[cid] || 0) < 2000
+        Date.now() - (GRADES_MEM_CACHE.lastSyncedScoresAt[cid] || 0) < 10000
       ) {
         return;
       }
@@ -1255,12 +1361,14 @@ const TeacherManageGrades = () => {
         if (
           controller.signal.aborted ||
           dirtyStudentIdsRef.current.size > 0 ||
-          isSavingRef.current
+          isSavingRef.current ||
+          pendingBgSyncRef.current > 0 ||
+          response.data?.error_debug
         ) {
           return;
         }
 
-        const scoresData = response.data?.data || response.data || [];
+        const scoresData = response.data?.data ?? response.data ?? [];
         const formattedFromApi = formatScoresList(scoresData, cid);
         GRADES_MEM_CACHE.lastSyncedScoresAt[cid] = Date.now();
 
@@ -1293,7 +1401,13 @@ const TeacherManageGrades = () => {
 
   const fetchMasterData = useCallback(
     async (forceRefresh = false) => {
-      if (dirtyStudentIdsRef.current.size > 0 || isSavingRef.current) return;
+      if (
+        dirtyStudentIdsRef.current.size > 0 ||
+        isSavingRef.current ||
+        pendingBgSyncRef.current > 0
+      ) {
+        return;
+      }
 
       if (!forceRefresh) {
         const cachedStd = readStorageJson(
@@ -1331,7 +1445,7 @@ const TeacherManageGrades = () => {
         Array.isArray(GRADES_MEM_CACHE.allStudents) &&
         GRADES_MEM_CACHE.allStudents.length > 0 &&
         Array.isArray(GRADES_MEM_CACHE.courses) &&
-        now - GRADES_MEM_CACHE.lastSyncedMasterAt < 2000
+        now - GRADES_MEM_CACHE.lastSyncedMasterAt < 10000
       ) {
         return;
       }
@@ -1349,11 +1463,13 @@ const TeacherManageGrades = () => {
           if (
             controller.signal.aborted ||
             dirtyStudentIdsRef.current.size > 0 ||
-            isSavingRef.current
+            isSavingRef.current ||
+            pendingBgSyncRef.current > 0 ||
+            stdRes.data?.error_debug
           ) {
             return;
           }
-          const rawStd = stdRes.data?.data || stdRes.data || [];
+          const rawStd = stdRes.data?.data ?? stdRes.data ?? [];
           const latestStudents = Array.isArray(rawStd) ? rawStd : [];
           const hydrated = hydrateStudentsWithAvatars(latestStudents);
 
@@ -1401,11 +1517,13 @@ const TeacherManageGrades = () => {
           if (
             controller.signal.aborted ||
             dirtyStudentIdsRef.current.size > 0 ||
-            isSavingRef.current
+            isSavingRef.current ||
+            pendingBgSyncRef.current > 0 ||
+            crsRes.data?.error_debug
           ) {
             return;
           }
-          const rawCrs = crsRes.data?.data || crsRes.data || [];
+          const rawCrs = crsRes.data?.data ?? crsRes.data ?? [];
           const latestCourses = Array.isArray(rawCrs) ? rawCrs : [];
           const newCrsStr = JSON.stringify(latestCourses);
 
@@ -1435,11 +1553,18 @@ const TeacherManageGrades = () => {
   // ✅ រាល់ពេលប្ដូរឆ្នាំសិក្សា ឬមុខវិជ្ជា ឱ្យ Reset ស្ថានភាពកែប្រែមិនទាន់រក្សាទុក
   useEffect(() => {
     dirtyStudentIdsRef.current.clear();
+    setSaveError('');
   }, [selectedYear, selectedCourse]);
 
   // ✅ បង្ហាញសិស្សភ្លាមៗក្នុង 0ms និងទាញពិន្ទុថ្មីពី Server (មិនជាន់លុបពិន្ទុដែលគ្រូកំពុងវាយ)
   useEffect(() => {
-    if (dirtyStudentIdsRef.current.size > 0 || isSavingRef.current) return;
+    if (
+      dirtyStudentIdsRef.current.size > 0 ||
+      isSavingRef.current ||
+      pendingBgSyncRef.current > 0
+    ) {
+      return;
+    }
 
     const cid = selectedYear !== 'all' ? String(selectedCourse || '') : '';
     if (!cid) {
@@ -1477,7 +1602,7 @@ const TeacherManageGrades = () => {
     fetchScoresInBackground,
   ]);
 
-  // ✅ Auto-Sync រៀងរាល់ 10 វិនាទី និងពេលប្ដូរ Tab (Cooldown 2 វិនាទី)
+  // ✅ Auto-Sync រៀងរាល់ 60 វិនាទី និងពេលប្ដូរ Tab (Cooldown 5 វិនាទី)
   useEffect(() => {
     fetchMasterData(false);
 
@@ -1485,18 +1610,19 @@ const TeacherManageGrades = () => {
       if (
         document.visibilityState !== 'visible' ||
         dirtyStudentIdsRef.current.size > 0 ||
-        isSavingRef.current
+        isSavingRef.current ||
+        pendingBgSyncRef.current > 0
       ) {
         return;
       }
 
-      if (Date.now() - GRADES_MEM_CACHE.lastSyncedMasterAt > 2000) {
+      if (Date.now() - GRADES_MEM_CACHE.lastSyncedMasterAt > 5000) {
         fetchMasterData(true);
       }
 
       if (selectedYear !== 'all' && selectedCourse !== '') {
         const cid = String(selectedCourse);
-        if (Date.now() - (GRADES_MEM_CACHE.lastSyncedScoresAt[cid] || 0) > 2000) {
+        if (Date.now() - (GRADES_MEM_CACHE.lastSyncedScoresAt[cid] || 0) > 5000) {
           fetchScoresInBackground(selectedYear, cid, true);
         }
       }
@@ -1506,14 +1632,15 @@ const TeacherManageGrades = () => {
       if (
         document.visibilityState === 'visible' &&
         dirtyStudentIdsRef.current.size === 0 &&
-        !isSavingRef.current
+        !isSavingRef.current &&
+        pendingBgSyncRef.current === 0
       ) {
         fetchMasterData(true);
         if (selectedYear !== 'all' && selectedCourse !== '') {
           fetchScoresInBackground(selectedYear, selectedCourse, true);
         }
       }
-    }, 10000);
+    }, 60000);
 
     window.addEventListener('focus', handleVisibilityOrFocus);
     document.addEventListener('visibilitychange', handleVisibilityOrFocus);
@@ -1687,39 +1814,45 @@ const TeacherManageGrades = () => {
     });
   };
 
-  // ✅ រក្សាទុកពិន្ទុសិស្សម្នាក់ៗ + បម្លែងត្រឡប់ទៅមាត្រដ្ឋាន 100 សម្រាប់ Backend
+  // ✅ រក្សាទុកពិន្ទុសិស្សម្នាក់ៗភ្លាមៗក្នុង 0ms (Optimistic Save + Error Recovery)
   const saveSingleRow = async (item) => {
-    if (!isCourseSelected) {
-      return;
-    }
+    if (!isCourseSelected) return;
 
-    setSavingRowId(item.student_id);
+    const cid = String(selectedCourse);
+    const stuKey = String(item.student_id);
+    const { total, backendFinal, letter, isPassed } = calculateRowMetrics(
+      item.assignment_score,
+      item.quiz_score,
+      item.midterm_score,
+      item.exam_score
+    );
+
+    const payload = {
+      student_id: item.student_id,
+      course_id: parseInt(cid, 10),
+      assignment_score: toRaw100Score(item.assignment_score, 20),
+      quiz_score: toRaw100Score(item.quiz_score, 20),
+      midterm_score: toRaw100Score(item.midterm_score, 25),
+      exam_score: toRaw100Score(item.exam_score, 35),
+      final_score: backendFinal !== null ? backendFinal : null,
+      grade_letter: letter || null,
+    };
+
+    // ✅ បង្ហាញស្ថានភាពរក្សាទុករួច + សរសេរ Cache ភ្លាមៗក្នុង 0ms
+    setSaveError('');
+    dirtyStudentIdsRef.current.delete(stuKey);
+    GRADES_MEM_CACHE.scoresByCourse[cid] = studentScoresRef.current;
+    GRADES_MEM_CACHE.lastSyncedScoresAt[cid] = Date.now();
+    persistCourseScoresSafely(currentTeacherId, cid, studentScoresRef.current);
+
+    setSavedRowId(item.student_id);
+    setTimeout(() => {
+      setSavedRowId((prev) => (prev === item.student_id ? null : prev));
+    }, 1500);
+
+    pendingBgSyncRef.current += 1;
     try {
-      const { total, backendFinal, letter, isPassed } = calculateRowMetrics(
-        item.assignment_score,
-        item.quiz_score,
-        item.midterm_score,
-        item.exam_score
-      );
-
-      const payload = {
-        student_id: item.student_id,
-        course_id: parseInt(selectedCourse, 10),
-        assignment_score: toRaw100Score(item.assignment_score, 20),
-        quiz_score: toRaw100Score(item.quiz_score, 20),
-        midterm_score: toRaw100Score(item.midterm_score, 25),
-        exam_score: toRaw100Score(item.exam_score, 35),
-        final_score: backendFinal !== null ? backendFinal : null,
-        grade_letter: letter || null,
-      };
-
       await api.post('/teacher/scores', payload);
-
-      dirtyStudentIdsRef.current.delete(String(item.student_id));
-      const cid = String(selectedCourse);
-      GRADES_MEM_CACHE.scoresByCourse[cid] = studentScores;
-      GRADES_MEM_CACHE.lastSyncedScoresAt[cid] = Date.now();
-      persistCourseScoresSafely(currentTeacherId, cid, studentScores);
 
       const passResultKm =
         total === null ? 'រង់ចាំពិន្ទុ' : isPassed ? 'ជាប់' : 'ធ្លាក់';
@@ -1733,63 +1866,86 @@ const TeacherManageGrades = () => {
         link: '/grades',
       });
     } catch (err) {
-      console.error(err);
+      console.error('Save single grade error:', err);
+      dirtyStudentIdsRef.current.add(stuKey);
+      setSavedRowId((prev) => (prev === item.student_id ? null : prev));
+      setSaveError(
+        err.response?.data?.message ||
+          t(
+            `មិនអាចរក្សាទុកពិន្ទុរបស់ «${item.student_name}» បានទេ សូមចុចរក្សាទុកម្ដងទៀត!`,
+            `Could not save grade for "${item.student_name}", please try again!`
+          )
+      );
     } finally {
-      setSavingRowId(null);
+      pendingBgSyncRef.current = Math.max(0, pendingBgSyncRef.current - 1);
     }
   };
 
-  // ✅ រក្សាទុកពិន្ទុសិស្សទាំងអស់ + បម្លែងត្រឡប់ទៅមាត្រដ្ឋាន 100 សម្រាប់ Backend
+  // ✅ រក្សាទុកពិន្ទុសិស្សទាំងអស់ភ្លាមៗក្នុង 0ms (Optimistic Save + Error Recovery)
   const handleSaveAll = async (e) => {
     if (e) e.preventDefault();
-    if (!isCourseSelected) {
-      return;
-    }
-    if (filteredScores.length === 0) return;
+    if (!isCourseSelected || filteredScores.length === 0) return;
 
-    setSavingAll(true);
+    const cid = String(selectedCourse);
+    const rowsToSave = [...filteredScores];
+    const scoresPayload = rowsToSave.map((item) => {
+      const { backendFinal, letter } = calculateRowMetrics(
+        item.assignment_score,
+        item.quiz_score,
+        item.midterm_score,
+        item.exam_score
+      );
+      return {
+        student_id: item.student_id,
+        course_id: parseInt(cid, 10),
+        assignment_score: toRaw100Score(item.assignment_score, 20),
+        quiz_score: toRaw100Score(item.quiz_score, 20),
+        midterm_score: toRaw100Score(item.midterm_score, 25),
+        exam_score: toRaw100Score(item.exam_score, 35),
+        final_score: backendFinal !== null ? backendFinal : null,
+        grade_letter: letter || null,
+      };
+    });
+
+    // ✅ បង្ហាញស្ថានភាពរក្សាទុករួច + សរសេរ Cache ភ្លាមៗក្នុង 0ms
+    setSaveError('');
+    rowsToSave.forEach((item) => {
+      dirtyStudentIdsRef.current.delete(String(item.student_id));
+    });
+    GRADES_MEM_CACHE.scoresByCourse[cid] = studentScoresRef.current;
+    GRADES_MEM_CACHE.lastSyncedScoresAt[cid] = Date.now();
+    persistCourseScoresSafely(currentTeacherId, cid, studentScoresRef.current);
+
+    setSavedAllFlash(true);
+    setTimeout(() => setSavedAllFlash(false), 1800);
+
+    pendingBgSyncRef.current += 1;
     try {
-      const scoresPayload = filteredScores.map((item) => {
-        const { backendFinal, letter } = calculateRowMetrics(
-          item.assignment_score,
-          item.quiz_score,
-          item.midterm_score,
-          item.exam_score
-        );
-        return {
-          student_id: item.student_id,
-          course_id: parseInt(selectedCourse, 10),
-          assignment_score: toRaw100Score(item.assignment_score, 20),
-          quiz_score: toRaw100Score(item.quiz_score, 20),
-          midterm_score: toRaw100Score(item.midterm_score, 25),
-          exam_score: toRaw100Score(item.exam_score, 35),
-          final_score: backendFinal !== null ? backendFinal : null,
-          grade_letter: letter || null,
-        };
-      });
-
       await api.put('/teacher/scores', { scores: scoresPayload });
-
-      filteredScores.forEach((item) => {
-        dirtyStudentIdsRef.current.delete(String(item.student_id));
-      });
-      const cid = String(selectedCourse);
-      GRADES_MEM_CACHE.scoresByCourse[cid] = studentScores;
-      GRADES_MEM_CACHE.lastSyncedScoresAt[cid] = Date.now();
-      persistCourseScoresSafely(currentTeacherId, cid, studentScores);
 
       pushLocalNotification({
         titleKm: 'បានរក្សាទុកពិន្ទុសិស្សទាំងអស់ជោគជ័យ',
         titleEn: 'All Student Grades Saved',
-        descKm: `បានរក្សាទុកតារាងពិន្ទុសិស្សចំនួន ${filteredScores.length} នាក់ សម្រាប់មុខវិជ្ជា «${activeCourseObj?.course_name || ''}»។`,
-        descEn: `Saved grades for ${filteredScores.length} students in "${activeCourseObj?.course_name || ''}".`,
+        descKm: `បានរក្សាទុកតារាងពិន្ទុសិស្សចំនួន ${rowsToSave.length} នាក់ សម្រាប់មុខវិជ្ជា «${activeCourseObj?.course_name || ''}»។`,
+        descEn: `Saved grades for ${rowsToSave.length} students in "${activeCourseObj?.course_name || ''}".`,
         category: 'grade',
         link: '/grades',
       });
     } catch (err) {
-      console.error(err);
+      console.error('Save all grades error:', err);
+      rowsToSave.forEach((item) => {
+        dirtyStudentIdsRef.current.add(String(item.student_id));
+      });
+      setSavedAllFlash(false);
+      setSaveError(
+        err.response?.data?.message ||
+          t(
+            'មិនអាចរក្សាទុកពិន្ទុទាំងអស់បានទេ សូមពិនិត្យអ៊ីនធឺណិត ឬចុចរក្សាទុកម្ដងទៀត!',
+            'Could not save all grades, please check your connection and try again!'
+          )
+      );
     } finally {
-      setSavingAll(false);
+      pendingBgSyncRef.current = Math.max(0, pendingBgSyncRef.current - 1);
     }
   };
 
@@ -2360,25 +2516,45 @@ const TeacherManageGrades = () => {
                   <span>{t('បញ្ចូលស្វ័យប្រវត្តិ', 'Auto Fill')}</span>
                 </button>
 
-                <button
-                  type="button"
-                  onClick={handleSaveAll}
-                  disabled={savingAll || filteredScores.length === 0}
-                  className="flex items-center gap-1.5 px-5 py-2.5 bg-blue-600 hover:bg-blue-700 text-white rounded-xl text-xs sm:text-sm font-extrabold transition shadow-md disabled:opacity-50 disabled:cursor-not-allowed cursor-pointer"
-                >
-                  {savingAll ? (
-                    <ArrowPathIcon className="w-4 h-4 animate-spin" />
-                  ) : (
-                    <CheckIcon className="w-4 h-4 stroke-[2.5]" />
-                  )}
-                  <span>{t('រក្សាទុកទាំងអស់', 'Save All Grades')}</span>
-                </button>
+               <button
+              type="button"
+              onClick={handleSaveAll}
+              disabled={savingAll || filteredScores.length === 0}
+              className={`flex items-center gap-1.5 px-5 py-2.5 text-white rounded-xl text-xs sm:text-sm font-extrabold transition shadow-md disabled:opacity-50 disabled:cursor-not-allowed cursor-pointer ${
+                savedAllFlash
+                  ? 'bg-emerald-600 hover:bg-emerald-500'
+                  : 'bg-blue-600 hover:bg-blue-700'
+              }`}
+            >
+              {savingAll ? (
+                <ArrowPathIcon className="w-4 h-4 animate-spin" />
+              ) : (
+                <CheckIcon className="w-4 h-4 stroke-[2.5]" />
+              )}
+              <span>
+                {savedAllFlash
+                  ? t('បានរក្សាទុករួច!', 'Saved!')
+                  : t('រក្សាទុកទាំងអស់', 'Save All Grades')}
+              </span>
+            </button>
               </div>
             )}
           </div>
         </div>
 
         {/* Table */}
+        {saveError && (
+      <div className="grd-pill-rose mx-6 mt-4 p-3.5 bg-rose-50 border border-rose-200 rounded-xl flex items-center justify-between gap-3 text-rose-600 animate-fadeIn">
+        <p className="text-xs font-bold leading-relaxed">{saveError}</p>
+        <button
+          type="button"
+          onClick={() => setSaveError('')}
+          className="p-1 hover:bg-rose-100 rounded-lg cursor-pointer shrink-0"
+        >
+          <XMarkIcon className="h-4 w-4" />
+        </button>
+      </div>
+    )}
         <div className="overflow-x-auto">
           <table className="grd-table min-w-full text-left border-collapse">
             <thead className="grd-table-head bg-gray-50 border-b border-gray-100">
@@ -2736,20 +2912,28 @@ const TeacherManageGrades = () => {
 
                       <td className="py-4 px-6 text-center whitespace-nowrap">
                         <button
-                          type="button"
-                          onClick={() => saveSingleRow(item)}
-                          disabled={
-                            !isCourseSelected || savingRowId === item.student_id
-                          }
-                          className="grd-pill-blue inline-flex items-center gap-1.5 px-4 py-1.5 bg-blue-50 hover:bg-blue-100 text-blue-600 border border-blue-200 text-xs font-extrabold rounded-xl transition disabled:opacity-50 disabled:cursor-not-allowed cursor-pointer"
-                        >
-                          {savingRowId === item.student_id ? (
-                            <ArrowPathIcon className="w-3.5 h-3.5 animate-spin" />
-                          ) : (
-                            <CheckIcon className="w-3.5 h-3.5 stroke-[2.5]" />
-                          )}
-                          <span>{t('រក្សាទុក', 'Save')}</span>
-                        </button>
+                      type="button"
+                      onClick={() => saveSingleRow(item)}
+                      disabled={
+                        !isCourseSelected || savingRowId === item.student_id
+                      }
+                      className={`inline-flex items-center gap-1.5 px-4 py-1.5 border text-xs font-extrabold rounded-xl transition disabled:opacity-50 disabled:cursor-not-allowed cursor-pointer ${
+                        savedRowId === item.student_id
+                          ? 'grd-btn-emerald bg-emerald-50 text-emerald-700 border-emerald-200'
+                          : 'grd-pill-blue bg-blue-50 hover:bg-blue-100 text-blue-600 border-blue-200'
+                      }`}
+                    >
+                      {savingRowId === item.student_id ? (
+                        <ArrowPathIcon className="w-3.5 h-3.5 animate-spin" />
+                      ) : (
+                        <CheckIcon className="w-3.5 h-3.5 stroke-[2.5]" />
+                      )}
+                      <span>
+                        {savedRowId === item.student_id
+                          ? t('រួចរាល់', 'Saved')
+                          : t('រក្សាទុក', 'Save')}
+                      </span>
+                    </button>
                       </td>
                     </tr>
                   );
