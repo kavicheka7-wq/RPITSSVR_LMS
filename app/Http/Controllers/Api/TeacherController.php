@@ -798,7 +798,7 @@ class TeacherController extends Controller
 
         try {
             $existing = Attendance::where('course_id', $validated['course_id'])
-                ->where('attendance_date', $validated['attendance_date'])
+                ->whereDate('attendance_date', $validated['attendance_date'])
                 ->whereIn('student_id', $possibleIds)
                 ->first();
 
@@ -877,7 +877,7 @@ class TeacherController extends Controller
        $saveAttendanceBatch = function () use ($validated, $studentsById, $studentsByUserId) {
             DB::transaction(function () use ($validated, $studentsById, $studentsByUserId) {
                 $existingByStudentId = Attendance::where('course_id', $validated['course_id'])
-                    ->where('attendance_date', $validated['attendance_date'])
+                    ->whereDate('attendance_date', $validated['attendance_date'])
                     ->get()
                     ->keyBy('student_id');
 
