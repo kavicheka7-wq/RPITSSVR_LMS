@@ -1640,10 +1640,17 @@ private function ensureQuizAnswersSchemaOnce(): void
         $student = auth()->user();
         $studentIds = $this->getStudentAllIds($student);
         $assignment = Assignment::findOrFail($request->assignment_id);
-
-        if ($assignment->due_date && now('Asia/Phnom_Penh')->gt(Carbon::parse($assignment->due_date, 'Asia/Phnom_Penh'))) {
-            return response()->json(['message' => 'ផុតកំណត់ថ្ងៃទទួលកិច្ចការនេះហើយ!'], 400);
-        }
+        
+        if ($assignment->due_date) {
+                    $rawDue = trim((string) ($assignment->getRawOriginal('due_date') ?? $assignment->due_date));
+                    $dueCarbon = Carbon::parse($rawDue, 'Asia/Phnom_Penh');
+                    if (strlen($rawDue) <= 10) {
+                        $dueCarbon = $dueCarbon->endOfDay();
+                    }
+                    if (now('Asia/Phnom_Penh')->gt($dueCarbon)) {
+                        return response()->json(['message' => 'ផុតកំណត់ថ្ងៃទទួលកិច្ចការនេះហើយ!'], 400);
+                    }
+                }
 
         $existing = AssignmentSubmission::select('id')
             ->where('assignment_id', $request->assignment_id)

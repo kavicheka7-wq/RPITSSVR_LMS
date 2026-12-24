@@ -448,14 +448,21 @@ const StudentAssignments = () => {
   const [submitError, setSubmitError] = useState('');
 
   useEffect(() => {
-    if (submitModalOpen) {
-      const prevOverflow = document.body.style.overflow;
-      document.body.style.overflow = 'hidden';
-      return () => {
-        document.body.style.overflow = prevOverflow;
-      };
-    }
-  }, [submitModalOpen]);
+    if (!submitModalOpen) return;
+    const prevOverflow = document.body.style.overflow;
+    document.body.style.overflow = 'hidden';
+    const handleKeyDown = (e) => {
+      if (e.key === 'Escape' && !submittingFile) {
+        setSubmitModalOpen(false);
+        setSubmitError('');
+      }
+    };
+    window.addEventListener('keydown', handleKeyDown);
+    return () => {
+      document.body.style.overflow = prevOverflow;
+      window.removeEventListener('keydown', handleKeyDown);
+    };
+  }, [submitModalOpen, submittingFile]);
 
   useEffect(() => {
     const routeCid = searchParams.get('course_id') || location.state?.courseId;
@@ -464,7 +471,7 @@ const StudentAssignments = () => {
     }
   }, [searchParams, location.state]);
 
-  // ✅ គាំទ្រទាំងឯកសារភ្ជាប់របស់គ្រូ (assignment_id) និងឯកសារដែលសិស្សផ្ញើ (submission_id)
+  // ✅ គាំទ្រទាំងឯកសារភ្ជាប់របស់គ្រូ (assignment_id), ឯកសារសិស្ស (submission_id) និង Cloudflare R2 URL
   const getStorageUrl = useCallback((pathOrSub, itemId = null, isAssignmentAttachment = false) => {
     const rawPath =
       typeof pathOrSub === 'object' && pathOrSub !== null
@@ -478,22 +485,11 @@ const StudentAssignments = () => {
 
     if (!rawPath || typeof rawPath !== 'string') return '#';
 
-   const trimmed = rawPath.trim();
+    const trimmed = rawPath.trim();
     if (!trimmed) return '#';
 
-    // បើជា blob: ឬ data: (ឯកសារជាប់នៅលើ Browser ផ្ទាល់) គឺឱ្យដើរធម្មតា
     if (trimmed.startsWith('data:') || trimmed.startsWith('blob:')) {
       return trimmed;
-    }
-
-    let cleanPath = trimmed;
-
-    // បើវាមានជាប់ Domain (http ឬ https) ត្រូវកាត់យកតែ path ឯកសារខាងក្រោយ
-    if (cleanPath.startsWith('http') || cleanPath.startsWith('//')) {
-      try {
-        const urlObj = new URL(cleanPath.startsWith('//') ? `https:${cleanPath}` : cleanPath);
-        cleanPath = urlObj.pathname;
-      } catch (e) {}
     }
 
     const backendBase = (
@@ -501,17 +497,34 @@ const StudentAssignments = () => {
       api.defaults?.baseURL ||
       'http://localhost:8000/api'
     ).replace(/\/api\/?$/, '');
-    
+
+    let cleanPath = trimmed;
+
+    // ✅ បើជា URL ខាងក្រៅ (ដូចជា Cloudflare R2) ឱ្យបើកផ្ទាល់ មិនបាច់កាត់ Domain ចោលទេ
+    if (cleanPath.startsWith('http://') || cleanPath.startsWith('https://') || cleanPath.startsWith('//')) {
+      try {
+        const fullUrl = cleanPath.startsWith('//') ? `https:${cleanPath}` : cleanPath;
+        const urlObj = new URL(fullUrl);
+        const backendOrigin = new URL(backendBase).origin;
+        if (urlObj.origin !== backendOrigin) {
+          return fullUrl;
+        }
+        cleanPath = urlObj.pathname;
+      } catch (e) {
+        return trimmed;
+      }
+    }
+
     // សម្អាតពាក្យ /storage/ ពីមុខចេញ ព្រោះ download-file API ត្រូវការតែ path ខាងក្នុង
     cleanPath = cleanPath.replace(/^\/?storage\//, '').replace(/^\/+/, '');
-    
+
     const idParam = resolvedId
       ? isAssignmentAttachment
         ? `&assignment_id=${encodeURIComponent(resolvedId)}`
         : `&submission_id=${encodeURIComponent(resolvedId)}`
       : '';
-      
-    return `${backendBase}/storage/${cleanPath}`;
+
+    return `${backendBase}/api/download-file?path=${encodeURIComponent(cleanPath)}${idParam}`;
   }, []);
 
   const fetchStudentCourses = useCallback(async () => {
@@ -552,9 +565,13 @@ const StudentAssignments = () => {
   const fetchAssignments = useCallback(
     async (forceRefresh = false) => {
       if (!forceRefresh && page === 1 && selectedCourse === 'all') {
-        const cachedAsg =
-          readStorageJson(getAssignmentsCacheKey(currentStudentId), null) ||
-          readStorageJson(getAssignmentsLegacyCacheKey(currentStudentId), null);
+       const cachedAsg =
+      (Array.isArray(STUDENT_ASG_MEM_CACHE.assignments) &&
+      STUDENT_ASG_MEM_CACHE.assignments.length > 0
+        ? STUDENT_ASG_MEM_CACHE.assignments
+        : null) ||
+      readStorageJson(getAssignmentsCacheKey(currentStudentId), null) ||
+      readStorageJson(getAssignmentsLegacyCacheKey(currentStudentId), null);
         const cachedMeta = readStorageJson(
           getAssignmentsMetaCacheKey(currentStudentId),
           null
@@ -577,7 +594,7 @@ const StudentAssignments = () => {
         STUDENT_ASG_MEM_CACHE.uid === currentStudentId &&
         Array.isArray(STUDENT_ASG_MEM_CACHE.assignments) &&
         STUDENT_ASG_MEM_CACHE.assignments.length > 0 &&
-        now - STUDENT_ASG_MEM_CACHE.lastSyncedAt < 2000
+        now - STUDENT_ASG_MEM_CACHE.lastSyncedAt < 10000
       ) {
         return;
       }
@@ -629,11 +646,9 @@ const StudentAssignments = () => {
           setMeta(metaData);
         }
 
-        if (page === 1 && selectedCourse === 'all') {
+       if (page === 1 && selectedCourse === 'all') {
           STUDENT_ASG_MEM_CACHE.uid = currentStudentId;
-          if (list.length > 0) {
-            STUDENT_ASG_MEM_CACHE.lastSyncedAt = Date.now();
-          }
+          STUDENT_ASG_MEM_CACHE.lastSyncedAt = Date.now();
           if (hasChanged) {
             STUDENT_ASG_MEM_CACHE.assignments = list;
             STUDENT_ASG_MEM_CACHE.meta = metaData;
@@ -661,7 +676,7 @@ const StudentAssignments = () => {
       if (
         document.visibilityState === 'visible' &&
         !submitModalOpen &&
-        Date.now() - STUDENT_ASG_MEM_CACHE.lastSyncedAt > 2000
+        Date.now() - STUDENT_ASG_MEM_CACHE.lastSyncedAt > 5000
       ) {
         fetchAssignments(true);
       }
@@ -671,7 +686,7 @@ const StudentAssignments = () => {
       if (document.visibilityState === 'visible' && !submitModalOpen) {
         fetchAssignments(true);
       }
-    }, 10000);
+    }, 60000);
 
     window.addEventListener('focus', handleVisibilityOrFocus);
     document.addEventListener('visibilitychange', handleVisibilityOrFocus);
@@ -844,11 +859,22 @@ const StudentAssignments = () => {
     setSubmitModalOpen(true);
   };
 
-  const handleFileChange = (e) => {
-    if (e.target.files && e.target.files[0]) {
-      setUploadFile(e.target.files[0]);
-      if (submitError) setSubmitError('');
+ const handleFileChange = (e) => {
+    const file = e.target.files?.[0];
+    if (!file) return;
+    if (file.size > 10 * 1024 * 1024) {
+      setUploadFile(null);
+      setSubmitError(
+        t(
+          'ទំហំឯកសារធំជាង 10MB ហើយ! សូមជ្រើសរើសឯកសារដែលមានទំហំតូចជាង 10MB។',
+          'File exceeds 10MB limit! Please choose a file smaller than 10MB.'
+        )
+      );
+      e.target.value = '';
+      return;
     }
+    setUploadFile(file);
+    if (submitError) setSubmitError('');
   };
 
   const handleAssignmentSubmit = async (e) => {
@@ -1640,9 +1666,10 @@ const StudentAssignments = () => {
           <div
             className="fixed inset-0 m-0 z-[9999] w-screen h-screen flex items-end sm:items-center justify-center bg-slate-950/75 md:backdrop-blur-md p-0 sm:p-4 overflow-y-auto animate-fadeIn"
             onClick={() => {
-              setSubmitModalOpen(false);
-              setSubmitError('');
-            }}
+            if (submittingFile) return;
+            setSubmitModalOpen(false);
+            setSubmitError('');
+          }}
           >
             <div
               className="std-asg-surface bg-white rounded-t-3xl sm:rounded-[1.75rem] shadow-2xl w-full max-w-lg overflow-hidden border border-gray-200 dark:border-slate-700"
