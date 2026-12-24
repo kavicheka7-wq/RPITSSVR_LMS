@@ -34,6 +34,29 @@ class StudentController extends Controller
     private array $preloadedTeachersByUserId = [];
     private array $preloadedUsersById = [];
     private array $optimizedAvatarMemo = [];
+    private static array $columnCache = [];
+
+
+    /**
+ * ✅ ឆែកជួរឈរ Database តាម Cache ២៤ ម៉ោង (មិនរត់ Query ឆែក Schema គ្រប់ Request ទេ)
+ */
+private function hasColumnCached(string $table, string $column): bool
+{
+    $key = "{$table}.{$column}";
+    if (array_key_exists($key, self::$columnCache)) {
+        return self::$columnCache[$key];
+    }
+
+    self::$columnCache[$key] = Cache::remember("lms_std_col_exists_v1_{$table}_{$column}", 86400, function () use ($table, $column) {
+        try {
+            return Schema::hasColumn($table, $column);
+        } catch (\Throwable $e) {
+            return false;
+        }
+    });
+
+    return self::$columnCache[$key];
+}
 
     /**
      * ✅ កំណត់ជួរឈរសម្រាប់តារាង lesson_files ដោយប្រើ Cache (0ms) និងមិនទាញយក file_data (Base64 ធំៗ) មកក្នុង RAM
@@ -1461,6 +1484,14 @@ class StudentController extends Controller
             }
 
             if ($dbFile) {
+                if (!empty($dbFile->file_path) && (str_starts_with(trim($dbFile->file_path), 'http://') || str_starts_with(trim($dbFile->file_path), 'https://'))) {
+                    return response()->json([
+                        'file_name' => $dbFile->file_name ?? $fileNameOnly,
+                        'mime_type' => $dbFile->mime_type ?? 'application/octet-stream',
+                        'url' => trim($dbFile->file_path),
+                    ]);
+                }
+
                 if (!empty($dbFile->file_path) && str_starts_with(trim($dbFile->file_path), 'data:')) {
                     if (preg_match('/^data:([^;]+);base64,(.+)$/s', trim($dbFile->file_path), $m)) {
                         return response()->json([
@@ -1567,17 +1598,14 @@ class StudentController extends Controller
         }
 
         $file = $request->file('file');
+       $realPath = $file->getRealPath() ?: $file->getPathname();
+        $rawBytes = ($realPath && file_exists($realPath)) ? file_get_contents($realPath) : null;
+        $mime = $file->getMimeType() ?: 'application/octet-stream';
+        $originalName = $file->getClientOriginalName();
         $filePath = $file->store('assignment_submissions', 'public');
 
-        try {
-            if (!Schema::hasColumn('assignment_submissions', 'file_data')) {
-                DB::statement('ALTER TABLE assignment_submissions ADD COLUMN file_data LONGTEXT NULL');
-            }
-            if (!Schema::hasColumn('assignment_submissions', 'original_filename')) {
-                DB::statement('ALTER TABLE assignment_submissions ADD COLUMN original_filename VARCHAR(255) NULL');
-            }
-        } catch (\Throwable $e) {
-        }
+        $hasOrigNameCol = $this->hasColumnCached('assignment_submissions', 'original_filename');
+        $hasFileDataCol = $this->hasColumnCached('assignment_submissions', 'file_data');
 
         $submission = AssignmentSubmission::create([
             'assignment_id' => $request->assignment_id,
@@ -1586,16 +1614,24 @@ class StudentController extends Controller
             'submitted_at' => now(),
         ]);
 
-        $extraColumns = [];
-        if (Schema::hasColumn('assignment_submissions', 'original_filename')) {
-            $extraColumns['original_filename'] = $file->getClientOriginalName();
+        if ($hasOrigNameCol) {
+            DB::table('assignment_submissions')
+                ->where('id', $submission->id)
+                ->update(['original_filename' => $originalName]);
         }
-        if (Schema::hasColumn('assignment_submissions', 'file_data')) {
-            $mime = $file->getMimeType() ?: 'application/octet-stream';
-            $extraColumns['file_data'] = 'data:' . $mime . ';base64,' . base64_encode(file_get_contents($file->getRealPath()));
-        }
-        if (!empty($extraColumns)) {
-            DB::table('assignment_submissions')->where('id', $submission->id)->update($extraColumns);
+
+        // ✅ រក្សាទុក Base64 នៅផ្ទៃខាងក្រោយ ក្រោយផ្ញើ Response រួច (មិនឱ្យយឺត API)
+        if ($rawBytes !== null && $hasFileDataCol) {
+            $subId = $submission->id;
+            app()->terminating(function () use ($subId, $rawBytes, $mime) {
+                try {
+                    DB::table('assignment_submissions')->where('id', $subId)->update([
+                        'file_data' => 'data:' . $mime . ';base64,' . base64_encode($rawBytes),
+                    ]);
+                } catch (\Throwable $bgErr) {
+                    Log::warning('Background student submission base64 save warning: ' . $bgErr->getMessage());
+                }
+            });
         }
 
         $submission->makeHidden(['file_data']);
@@ -1914,7 +1950,7 @@ class StudentController extends Controller
             'submitted_at' => now(),
         ]);
 
-        if (Schema::hasColumn('quiz_attempts', 'answers')) {
+        if ($this->hasColumnCached('quiz_attempts', 'answers')) {
             DB::table('quiz_attempts')
                 ->where('id', $attempt->id)
                 ->update(['answers' => json_encode(array_values($answers), JSON_UNESCAPED_UNICODE)]);
@@ -1993,12 +2029,12 @@ class StudentController extends Controller
                 'id', 'course_id', 'title', 'description', 'due_date',
                 'total_score', 'created_at', 'updated_at',
             ];
-            if (Schema::hasColumn('assignments', 'file_path')) {
-                $asgCols[] = 'file_path';
-            }
-            if (Schema::hasColumn('assignments', 'original_filename')) {
-                $asgCols[] = 'original_filename';
-            }
+           if ($this->hasColumnCached('assignments', 'file_path')) {
+            $asgCols[] = 'file_path';
+        }
+        if ($this->hasColumnCached('assignments', 'original_filename')) {
+            $asgCols[] = 'original_filename';
+        }
 
             $query = Assignment::select($asgCols)
                 ->with(['course.department'])

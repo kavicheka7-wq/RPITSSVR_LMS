@@ -187,11 +187,13 @@ const persistStudentLessonsFast = (uid, lessonsList, deptCoursesList) => {
           (tchId && avatarMap[`tch_${tchId}`]);
 
         // ✅ បើជា URL ថ្មី (Cloudflare R2) ឱ្យជំនួសរូបចាស់ភ្លាមៗ
-        if (!rawImg.startsWith('data:image')) {
-          if (cid) avatarMap[`crs_${cid}`] = rawImg;
-          if (tchId) avatarMap[`tch_${tchId}`] = rawImg;
-          if (nameKey) avatarMap[nameKey] = rawImg;
-          schedulePersistTeacherAvatars();
+       if (!rawImg.startsWith('data:image') || rawImg.length < 25000) {
+          if (existingCached !== rawImg) {
+            if (cid) avatarMap[`crs_${cid}`] = rawImg;
+            if (tchId) avatarMap[`tch_${tchId}`] = rawImg;
+            if (nameKey) avatarMap[nameKey] = rawImg;
+            schedulePersistTeacherAvatars();
+          }
         } else if (!existingCached || existingCached.length > 25000) {
           if (cid && !avatarMap[`crs_${cid}`]) avatarMap[`crs_${cid}`] = rawImg;
           if (tchId && !avatarMap[`tch_${tchId}`]) avatarMap[`tch_${tchId}`] = rawImg;
@@ -622,7 +624,7 @@ const getFileTypeMeta = (fileName) => {
 const extractYouTubeId = (url) => {
   if (!url) return null;
   const regExp =
-    /^.*(youtu.be\/|v\/|u\/\w\/|embed\/|watch\?v=|&v=|shorts\/)([^#&?]*).*/;
+    /^.*(youtu.be\/|v\/|u\/\w\/|embed\/|watch\?v=|&v=|shorts\/|live\/)([^#&?]*).*/;
   const match = String(url).match(regExp);
   return match && match[2] && match[2].length === 11 ? match[2] : null;
 };
@@ -746,13 +748,17 @@ const StudentLessons = () => {
   const [playingVideo, setPlayingVideo] = useState(null);
 
   useEffect(() => {
-    if (playingVideo) {
-      const prevOverflow = document.body.style.overflow;
-      document.body.style.overflow = 'hidden';
-      return () => {
-        document.body.style.overflow = prevOverflow;
-      };
-    }
+    if (!playingVideo) return;
+    const prevOverflow = document.body.style.overflow;
+    document.body.style.overflow = 'hidden';
+    const handleKeyDown = (e) => {
+      if (e.key === 'Escape') setPlayingVideo(null);
+    };
+    window.addEventListener('keydown', handleKeyDown);
+    return () => {
+      document.body.style.overflow = prevOverflow;
+      window.removeEventListener('keydown', handleKeyDown);
+    };
   }, [playingVideo]);
 
   const handleScrollTeacherBar = (direction) => {
@@ -1042,7 +1048,7 @@ const StudentLessons = () => {
         cachedForUser.length > 0 &&
         Array.isArray(cachedDeptCrs) &&
         cachedDeptCrs.length > 0 &&
-        now - STUDENT_LESSONS_MEM_CACHE.lastSyncedAt < 2000
+        now - STUDENT_LESSONS_MEM_CACHE.lastSyncedAt < 10000
       ) {
         return;
       }
@@ -1165,20 +1171,33 @@ const StudentLessons = () => {
         }
 
        // ✅ ផ្ទៀងផ្ទាត់ថាមានមេរៀន ឯកសារ ឬវីដេអូថ្មីផ្លាស់ប្ដូរមែនឬអត់ មុននឹង Update អេក្រង់
-        const buildSignature = (list) =>
+       const buildSignature = (list) =>
           (Array.isArray(list) ? list : [])
-            .map(
-              (l) =>
-                `${l.id}:${l.title}:${l.files?.length || 0}:${l.videos?.length || 0}`
-            )
+            .map((l) => {
+              const fileIds = (l.files || []).map((f) => `${f.id}:${f.file_name}`).join(',');
+              const videoIds = (l.videos || []).map((v) => `${v.id}:${v.title}`).join(',');
+              return `${l.id}:${l.title}:${l.lesson_order || 0}:${fileIds}:${videoIds}`;
+            })
+            .join('|');
+
+        const buildCoursesSig = (list) =>
+          (Array.isArray(list) ? list : [])
+            .map((c) => {
+              const tImg =
+                c.teacher_profile?.profile_image ||
+                c.teacher?.profile_image ||
+                c.teacher_image ||
+                '';
+              return `${c.id}:${c.course_name}:${c.year || ''}:${(c.years_list || []).join(',')}:${typeof tImg === 'string' ? tImg.slice(0, 40) : ''}`;
+            })
             .join('|');
 
         const oldSig = buildSignature(STUDENT_LESSONS_MEM_CACHE.lessons);
         const newSig = buildSignature(validLessons);
         const coursesChanged =
           validDeptCourses.length > 0 &&
-          validDeptCourses.length !==
-            (STUDENT_LESSONS_MEM_CACHE.deptCourses?.length || 0);
+          buildCoursesSig(validDeptCourses) !==
+            buildCoursesSig(STUDENT_LESSONS_MEM_CACHE.deptCourses);
 
         STUDENT_LESSONS_MEM_CACHE.uid = currentStudentId;
         if (validLessons.length > 0 || validDeptCourses.length > 0) {
@@ -1217,7 +1236,7 @@ const StudentLessons = () => {
       if (
         document.visibilityState === 'visible' &&
         !playingVideo &&
-        Date.now() - STUDENT_LESSONS_MEM_CACHE.lastSyncedAt > 2000
+        Date.now() - STUDENT_LESSONS_MEM_CACHE.lastSyncedAt > 5000
       ) {
         fetchLessons(true);
       }
@@ -1227,7 +1246,7 @@ const StudentLessons = () => {
       if (document.visibilityState === 'visible' && !playingVideo) {
         fetchLessons(true);
       }
-    }, 10000);
+    }, 60000);
 
     window.addEventListener('focus', handleVisibilityOrFocus);
     document.addEventListener('visibilitychange', handleVisibilityOrFocus);
@@ -1245,7 +1264,7 @@ const StudentLessons = () => {
   // ============================================================================
   // 📌 ផ្នែកទី៥៖ មុខងារទាញយកឯកសារមេរៀន (Download File - គាំទ្រ Railway & Base64)
   // ============================================================================
-  const handleDownloadFile = async (docOrPath, fileName, fileId) => {
+ const handleDownloadFile = async (docOrPath, fileName, fileId) => {
     const rawPath =
       typeof docOrPath === 'object' && docOrPath !== null
         ? docOrPath.file_data || docOrPath.file_path || ''
@@ -1270,33 +1289,56 @@ const StudentLessons = () => {
     }
 
     if (trimmed.startsWith('http://') || trimmed.startsWith('https://')) {
-      window.open(trimmed, '_blank');
+      window.open(trimmed, '_blank', 'noopener,noreferrer');
       return;
     }
 
     const cleanPath = trimmed.replace(/^\/?storage\//, '').replace(/^\/+/, '');
     const cacheKey = resolvedId ? `id_${resolvedId}` : cleanPath;
 
+    const triggerBlobDownload = (rawBase64, mimeType, downloadName) => {
+      const pureBase64 = rawBase64.includes(',')
+        ? rawBase64.split(',').pop()
+        : rawBase64;
+      const binaryString = window.atob(pureBase64.replace(/\s/g, ''));
+      const bytes = new Uint8Array(binaryString.length);
+      for (let i = 0; i < binaryString.length; i++) {
+        bytes[i] = binaryString.charCodeAt(i);
+      }
+      const blob = new Blob([bytes], {
+        type: mimeType || 'application/octet-stream',
+      });
+      const url = window.URL.createObjectURL(blob);
+      const link = document.createElement('a');
+      link.href = url;
+      link.setAttribute('download', downloadName || 'lesson-file');
+      document.body.appendChild(link);
+      link.click();
+      link.parentNode.removeChild(link);
+      setTimeout(() => window.URL.revokeObjectURL(url), 1000);
+    };
+
+    const openFallbackDownload = (directUrl = null) => {
+      if (directUrl) {
+        window.open(directUrl, '_blank', 'noopener,noreferrer');
+        return;
+      }
+      const backendBase = (
+        import.meta.env.VITE_API_URL ||
+        api.defaults?.baseURL ||
+        'http://localhost:8000/api'
+      ).replace(/\/api\/?$/, '');
+      const fallbackUrl = `${backendBase}/api/download-file?path=${encodeURIComponent(
+        cleanPath
+      )}${resolvedId ? `&id=${encodeURIComponent(resolvedId)}` : ''}`;
+      window.open(fallbackUrl, '_blank', 'noopener,noreferrer');
+    };
+
     setDownloadingFileId(resolvedId || rawPath);
     try {
       const cached = STUDENT_LESSONS_MEM_CACHE.fileCacheByPath[cacheKey];
       if (cached?.base64) {
-        const binaryString = window.atob(cached.base64);
-        const bytes = new Uint8Array(binaryString.length);
-        for (let i = 0; i < binaryString.length; i++) {
-          bytes[i] = binaryString.charCodeAt(i);
-        }
-        const blob = new Blob([bytes], {
-          type: cached.mime || 'application/octet-stream',
-        });
-        const url = window.URL.createObjectURL(blob);
-        const link = document.createElement('a');
-        link.href = url;
-        link.setAttribute('download', fileName || 'lesson-file');
-        document.body.appendChild(link);
-        link.click();
-        link.parentNode.removeChild(link);
-        window.URL.revokeObjectURL(url);
+        triggerBlobDownload(cached.base64, cached.mime, fileName);
         return;
       }
 
@@ -1306,38 +1348,23 @@ const StudentLessons = () => {
           ...(resolvedId ? { id: resolvedId } : {}),
         },
       });
+
       if (res.data?.base64) {
+        const mime = res.data.mime_type || 'application/octet-stream';
         STUDENT_LESSONS_MEM_CACHE.fileCacheByPath[cacheKey] = {
           base64: res.data.base64,
-          mime: res.data.mime_type || 'application/octet-stream',
+          mime,
         };
-        const binaryString = window.atob(res.data.base64);
-        const bytes = new Uint8Array(binaryString.length);
-        for (let i = 0; i < binaryString.length; i++) {
-          bytes[i] = binaryString.charCodeAt(i);
-        }
-        const blob = new Blob([bytes], {
-          type: res.data.mime_type || 'application/octet-stream',
-        });
-        const url = window.URL.createObjectURL(blob);
-        const link = document.createElement('a');
-        link.href = url;
-        link.setAttribute('download', fileName || res.data.file_name || 'lesson-file');
-        document.body.appendChild(link);
-        link.click();
-        link.parentNode.removeChild(link);
-        window.URL.revokeObjectURL(url);
+        triggerBlobDownload(
+          res.data.base64,
+          mime,
+          fileName || res.data.file_name || 'lesson-file'
+        );
+      } else {
+        openFallbackDownload(res.data?.url || res.data?.file_url || null);
       }
     } catch (error) {
-      const backendBase = (
-        import.meta.env.VITE_API_URL ||
-        api.defaults?.baseURL ||
-        'http://localhost:8000/api'
-      ).replace(/\/api\/?$/, '');
-      const fallbackUrl = `${backendBase}/api/download-file?path=${encodeURIComponent(
-        cleanPath
-      )}${resolvedId ? `&id=${encodeURIComponent(resolvedId)}` : ''}`;
-      window.open(fallbackUrl, '_blank');
+      openFallbackDownload();
     } finally {
       setDownloadingFileId(null);
     }
@@ -1706,7 +1733,7 @@ const StudentLessons = () => {
   const handleSelectCourseFolder = (folder) => {
     setSelectedCourseId(String(folder.courseId));
     // ✅ ទាញទិន្នន័យថ្មីតែនៅពេល Cache ហួស 25 វិនាទីប៉ុណ្ណោះ (មិនបាញ់ API រាល់ពេលចុចទេ)
-    if (Date.now() - STUDENT_LESSONS_MEM_CACHE.lastSyncedAt > 2000) {
+    if (Date.now() - STUDENT_LESSONS_MEM_CACHE.lastSyncedAt > 10000) {
       fetchLessons(true);
     }
     if (folder.docsItems.length === 0 && folder.vidsItems.length > 0) {
@@ -2730,11 +2757,12 @@ const StudentLessons = () => {
                   ></iframe>
                 ) : (
                   <video
-                    src={getViewUrl(playingVideo.video_url)}
-                    controls
-                    autoPlay
-                    className="w-full h-full object-contain"
-                  >
+                src={getViewUrl(playingVideo.video_url)}
+                controls
+                autoPlay
+                playsInline
+                className="w-full h-full object-contain"
+              >
                     {t(
                       'កម្មវិធីរុករករបស់អ្នកមិនគាំទ្រការចាក់វីដេអូនេះទេ។',
                       'Your browser does not support the video tag.'
