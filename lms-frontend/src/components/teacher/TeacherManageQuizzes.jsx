@@ -74,6 +74,41 @@ const readStorageJson = (key, fallback) => {
   }
 };
 
+const isTempId = (id) => String(id ?? '').startsWith('temp_');
+
+// ✅ លុបជួរ temp_ (ទាំងកម្រងសំណួរ និងសំណួរខាងក្នុង) ចេញមុន Save ចូល Storage
+const stripHeavyQuizzesForCache = (list) => {
+  if (!Array.isArray(list)) return [];
+  return list
+    .filter((q) => q && !isTempId(q.id))
+    .map((q) => {
+      if (typeof q !== 'object') return q;
+      const copy = { ...q };
+      if (Array.isArray(copy.questions)) {
+        const filteredQs = copy.questions.filter((item) => item && !isTempId(item.id));
+        if (filteredQs.length !== copy.questions.length) {
+          copy.questions = filteredQs;
+          copy.questions_count = filteredQs.length;
+        }
+      }
+      return copy;
+    });
+};
+
+const safeSaveQuizzesCache = (uid, list) => {
+  runWhenIdle(() => {
+    const slim = stripHeavyQuizzesForCache(list);
+    try {
+      const str = JSON.stringify(slim);
+      try {
+        sessionStorage.setItem(getQuizzesCacheKey(uid), str);
+      } catch {}
+      localStorage.setItem(getQuizzesCacheKey(uid), str);
+      localStorage.setItem(CACHE_KEY_SHARED_QUIZZES, str);
+    } catch {}
+  });
+};
+
 const stripHeavyStudentsForCache = (list) => {
   if (!Array.isArray(list)) return [];
   return list.map((stu) => {
@@ -250,35 +285,44 @@ const toComparableTimeMs = (val) => {
 const detectStudentYearNum = (student) => {
   if (!student) return null;
 
-  const rawBatch = (
+  const normalizeText = (val) =>
+    (val ?? '')
+      .toString()
+      .replace(/[\u200B-\u200D\uFEFF]/g, '')
+      .replace(/[០-៩]/g, (ch) => String('០១២៣៤៥៦៧៨៩'.indexOf(ch)))
+      .toLowerCase()
+      .trim();
+
+  const rawBatch = normalizeText(
     student.batch_year ??
-    student.year ??
-    student.academic_year ??
-    student.student?.batch_year ??
-    student.student?.year ??
-    ''
-  )
-    .toString()
-    .toLowerCase()
-    .trim();
+      student.year ??
+      student.academic_year ??
+      student.study_year ??
+      student.year_level ??
+      student.student?.batch_year ??
+      student.student?.year ??
+      student.student?.academic_year ??
+      student.student_profile?.batch_year ??
+      student.student_profile?.year ??
+      ''
+  );
 
-  if (/ឆ្នាំទី\s*(?:៤|4)|year\s*(?:4|៤)|\by4\b/.test(rawBatch)) return '4';
-  if (/ឆ្នាំទី\s*(?:៣|3)|year\s*(?:3|៣)|\by3\b/.test(rawBatch)) return '3';
-  if (/ឆ្នាំទី\s*(?:២|2)|year\s*(?:2|២)|\by2\b/.test(rawBatch)) return '2';
-  if (/ឆ្នាំទី\s*(?:១|1)|year\s*(?:1|១)|\by1\b/.test(rawBatch)) return '1';
+  let m =
+    rawBatch.match(/ឆ្នាំ\s*(?:ទី)?\s*([1-4])/) ||
+    rawBatch.match(/(?:year|yr)[\s\-_]*([1-4])/) ||
+    rawBatch.match(/(?:^|[\s\-_(])y([1-4])(?:$|[\s\-_)])/) ||
+    rawBatch.match(/\b([1-4])(?:st|nd|rd|th)\b/) ||
+    rawBatch.match(/^([1-4])$/);
+  if (m) return m[1];
 
-  if (rawBatch === '4' || rawBatch === '៤') return '4';
-  if (rawBatch === '3' || rawBatch === '៣') return '3';
-  if (rawBatch === '2' || rawBatch === '២') return '2';
-  if (rawBatch === '1' || rawBatch === '១') return '1';
-
-  const rawCode = (student.student_code ?? student.student?.student_code ?? '')
-    .toString()
-    .toLowerCase();
-  if (/\by4\b|-y4-/.test(rawCode)) return '4';
-  if (/\by3\b|-y3-/.test(rawCode)) return '3';
-  if (/\by2\b|-y2-/.test(rawCode)) return '2';
-  if (/\by1\b|-y1-/.test(rawCode)) return '1';
+  const rawCode = normalizeText(
+    student.student_code ??
+      student.student?.student_code ??
+      student.student_profile?.student_code ??
+      ''
+  );
+  m = rawCode.match(/(?:^|[\s\-_(])y([1-4])(?:$|[\s\-_)])/);
+  if (m) return m[1];
 
   return null;
 };
@@ -300,6 +344,12 @@ const extractStudentCourseIds = (student) => {
       if (cid != null && typeof cid !== 'object') ids.add(String(cid));
     });
   }
+  if (Array.isArray(student.enrolled_courses)) {
+    student.enrolled_courses.forEach((c) => {
+      const cid = c?.id ?? c?.course_id ?? c?.pivot?.course_id ?? c;
+      if (cid != null && typeof cid !== 'object') ids.add(String(cid));
+    });
+  }
   if (Array.isArray(student.enrollments)) {
     student.enrollments.forEach((e) => {
       const cid = e?.course_id ?? e?.course?.id ?? e;
@@ -317,14 +367,29 @@ const isStudentEnrolledInCourse = (student, courseId, courseMap) => {
   if (directCourseIds.includes(cid)) return true;
 
   const mappedIds = courseMap?.[cid];
-  if (Array.isArray(mappedIds)) {
-    return (
-      mappedIds.includes(Number(student.id)) ||
-      mappedIds.includes(String(student.id)) ||
-      (student.user_id &&
-        (mappedIds.includes(Number(student.user_id)) ||
-          mappedIds.includes(String(student.user_id))))
+  if (Array.isArray(mappedIds) && mappedIds.length > 0) {
+    const candidateStudentIds = [
+      student.id,
+      student.user_id,
+      student.student_id,
+      student.student?.id,
+      student.student?.user_id,
+      student.student_profile?.id,
+      student.student_profile?.user_id,
+      student.user?.id,
+    ]
+      .filter((v) => v !== undefined && v !== null && v !== '')
+      .map((v) => String(v));
+
+    const mappedStrSet = new Set(
+      mappedIds.map((item) =>
+        typeof item === 'object' && item !== null
+          ? String(item.student_id ?? item.user_id ?? item.id ?? '')
+          : String(item)
+      )
     );
+
+    return candidateStudentIds.some((sid) => mappedStrSet.has(sid));
   }
 
   return false;
@@ -533,6 +598,7 @@ export default function TeacherManageQuizzes() {
   const [failedAvatars, setFailedAvatars] = useState({});
   const abortControllerRef = useRef(null);
   const isBusyRef = useRef(false);
+  const pendingBgSyncRef = useRef(0);
 
   const initialRouteCourseId =
     searchParams.get('course_id') || location.state?.courseId || '';
@@ -631,6 +697,7 @@ export default function TeacherManageQuizzes() {
   const [showAddModal, setShowAddModal] = useState(false);
   const [editingQuiz, setEditingQuiz] = useState(null);
   const [isSubmitting, setIsSubmitting] = useState(false);
+  const [formError, setFormError] = useState('');
   const [deleteQuestionTarget, setDeleteQuestionTarget] = useState(null);
 
   // ============================================================================
@@ -788,7 +855,7 @@ export default function TeacherManageQuizzes() {
 
   const fetchAllQuizzesData = useCallback(
     async (forceRefresh = false) => {
-      if (isBusyRef.current) return;
+      if (isBusyRef.current || pendingBgSyncRef.current > 0) return;
 
       if (!forceRefresh) {
         const cachedQuz = readStorageJson(getQuizzesCacheKey(currentTeacherId), null);
@@ -822,7 +889,7 @@ export default function TeacherManageQuizzes() {
         QUIZZES_MEM_CACHE.quizzes.length > 0 &&
         Array.isArray(QUIZZES_MEM_CACHE.courses) &&
         QUIZZES_MEM_CACHE.courses.length > 0 &&
-        now - QUIZZES_MEM_CACHE.lastSyncedAt < 2000
+        now - QUIZZES_MEM_CACHE.lastSyncedAt < 10000
       ) {
         return;
       }
@@ -839,7 +906,7 @@ export default function TeacherManageQuizzes() {
         .then((quzRes) => {
           if (
             controller.signal.aborted ||
-            isBusyRef.current ||
+            isBusyRef.current || pendingBgSyncRef.current > 0 ||
             quzRes.data?.error_debug
           ) {
             return;
@@ -856,14 +923,7 @@ export default function TeacherManageQuizzes() {
           if (hasChanged) {
             setQuizzes(validQuizzes);
             QUIZZES_MEM_CACHE.quizzes = validQuizzes;
-            runWhenIdle(() => {
-              try {
-                const str = JSON.stringify(validQuizzes);
-                sessionStorage.setItem(getQuizzesCacheKey(currentTeacherId), str);
-                localStorage.setItem(getQuizzesCacheKey(currentTeacherId), str);
-                localStorage.setItem(CACHE_KEY_SHARED_QUIZZES, str);
-              } catch {}
-            });
+            safeSaveQuizzesCache(currentTeacherId, validQuizzes);
           }
         })
         .catch((error) => {
@@ -960,17 +1020,22 @@ export default function TeacherManageQuizzes() {
       if (
         document.visibilityState === 'visible' &&
         !isBusyRef.current &&
-        Date.now() - QUIZZES_MEM_CACHE.lastSyncedAt > 2000
+        pendingBgSyncRef.current === 0 &&
+        Date.now() - QUIZZES_MEM_CACHE.lastSyncedAt > 5000
       ) {
         fetchAllQuizzesData(true);
       }
     };
 
     const syncInterval = setInterval(() => {
-      if (document.visibilityState === 'visible' && !isBusyRef.current) {
+      if (
+        document.visibilityState === 'visible' &&
+        !isBusyRef.current &&
+        pendingBgSyncRef.current === 0
+      ) {
         fetchAllQuizzesData(true);
       }
-    }, 10000);
+    }, 60000);
 
     window.addEventListener('focus', handleVisibilityOrFocus);
     document.addEventListener('visibilitychange', handleVisibilityOrFocus);
@@ -1032,7 +1097,7 @@ export default function TeacherManageQuizzes() {
     return norm || shift || '—';
   };
 
-  const enrichedCourses = useMemo(() => {
+ const enrichedCourses = useMemo(() => {
     const courseById = new Map();
 
     if (Array.isArray(courses)) {
@@ -1066,19 +1131,58 @@ export default function TeacherManageQuizzes() {
         if (normShift) shiftsSet.add(normShift);
       });
 
-      let primaryYear = detectStudentYearNum({
-        batch_year: `${course.course_name || ''} ${course.course_code || ''} ${
-          course.description || ''
-        } ${course.year || ''}`,
-      });
-
-      if (!primaryYear) {
-        const sortedYears = Object.keys(yearFreq);
-        if (sortedYears.length > 0) {
-          primaryYear = sortedYears.reduce((a, b) => (yearFreq[a] >= yearFreq[b] ? a : b));
-        } else {
-          primaryYear = '1';
+      // Fallback៖ បើ course មាន students ឬ enrollments ភ្ជាប់មកស្រាប់ពី API
+      if (Object.keys(yearFreq).length === 0) {
+        if (Array.isArray(course.students)) {
+          course.students.forEach((s) => {
+            const y = detectStudentYearNum(s);
+            if (y) yearFreq[y] = (yearFreq[y] || 0) + 1;
+            const normShift = normalizeShiftKey(s.study_shift);
+            if (normShift) shiftsSet.add(normShift);
+          });
         }
+        if (Array.isArray(course.enrollments)) {
+          course.enrollments.forEach((enr) => {
+            const stu = enr?.student || enr?.user || enr;
+            const y = detectStudentYearNum(stu);
+            if (y) yearFreq[y] = (yearFreq[y] || 0) + 1;
+            const normShift = normalizeShiftKey(stu?.study_shift);
+            if (normShift) shiftsSet.add(normShift);
+          });
+        }
+      }
+
+      const backendYears = Array.isArray(course.enrolled_years)
+        ? course.enrolled_years
+            .map((y) => String(y))
+            .filter((y) => ['1', '2', '3', '4'].includes(y))
+        : [];
+
+      const enrolledYears =
+        Object.keys(yearFreq).length > 0
+          ? Object.keys(yearFreq).sort()
+          : Array.from(new Set(backendYears)).sort();
+
+      // ✅ ទី១៖ ដាក់អាទិភាពលើឆ្នាំសិក្សារបស់សិស្សដែលបានចុះឈ្មោះរៀនពិតប្រាកដមុនគេ
+      let primaryYear = null;
+      if (Object.keys(yearFreq).length > 0) {
+        primaryYear = enrolledYears.reduce((a, b) =>
+          (yearFreq[a] || 0) >= (yearFreq[b] || 0) ? a : b
+        );
+      } else if (
+        course.primary_year &&
+        ['1', '2', '3', '4'].includes(String(course.primary_year))
+      ) {
+        primaryYear = String(course.primary_year);
+      } else if (enrolledYears.length > 0) {
+        primaryYear = enrolledYears[0];
+      }
+
+      // ✅ ទី២៖ បើមិនទាន់មានសិស្សចុះឈ្មោះទេ ទើបឆែកលេខឆ្នាំពីឈ្មោះ ឬកូដមុខវិជ្ជា (មិនបង្ខំដាក់ឆ្នាំទី១)
+      if (!primaryYear) {
+        primaryYear = detectStudentYearNum({
+          batch_year: `${course.year || ''} ${course.course_code || ''} ${course.course_name || ''}`,
+        });
       }
 
       if (shiftsSet.size === 0) {
@@ -1100,8 +1204,14 @@ export default function TeacherManageQuizzes() {
       return {
         ...course,
         enrolledCount: enrolledList.length,
-        primaryYear: String(primaryYear),
-        yearsList: [String(primaryYear)],
+        enrolledYears,
+        primaryYear: primaryYear ? String(primaryYear) : null,
+        yearsList:
+          enrolledYears.length > 0
+            ? enrolledYears
+            : primaryYear
+            ? [String(primaryYear)]
+            : [],
         shiftsList: Array.from(shiftsSet),
       };
     });
@@ -1123,12 +1233,17 @@ export default function TeacherManageQuizzes() {
     [allStudents, courseMap]
   );
 
+  // ✅ ទាញយកតែមុខវិជ្ជាដែលត្រូវនឹងឆ្នាំនោះពិតប្រាកដ (មិនបង្ហាញមុខវិជ្ជាឆ្នាំផ្សេងទេ)
   const getCoursesForYearKey = useCallback(
     (yearKey) => {
       if (!yearKey || yearKey === 'all') return enrichedCourses;
       const targetYear = String(yearKey);
-      const matched = enrichedCourses.filter((course) => String(course.primaryYear) === targetYear);
-      return matched.length > 0 ? matched : enrichedCourses;
+      return enrichedCourses.filter((course) => {
+        if (Array.isArray(course.enrolledYears) && course.enrolledYears.length > 0) {
+          return course.enrolledYears.includes(targetYear);
+        }
+        return course.primaryYear === targetYear;
+      });
     },
     [enrichedCourses]
   );
@@ -1141,16 +1256,25 @@ export default function TeacherManageQuizzes() {
   const modalAvailableCourses = useMemo(() => {
     if (selectedYear !== 'all' && selectedYear !== '') {
       const yearCourses = getCoursesForYearKey(selectedYear);
+      const baseList =
+        yearCourses.length > 0
+          ? yearCourses
+          : enrichedCourses.filter(
+              (c) =>
+                !c.primaryYear &&
+                (!Array.isArray(c.enrolledYears) || c.enrolledYears.length === 0)
+            );
+
       if (editingQuiz && editingQuiz.course_id) {
-        const exists = yearCourses.some((c) => String(c.id) === String(editingQuiz.course_id));
+        const exists = baseList.some((c) => String(c.id) === String(editingQuiz.course_id));
         if (!exists) {
           const currentCourseObj = enrichedCourses.find(
             (c) => String(c.id) === String(editingQuiz.course_id)
           );
-          if (currentCourseObj) return [currentCourseObj, ...yearCourses];
+          if (currentCourseObj) return [currentCourseObj, ...baseList];
         }
       }
-      return yearCourses;
+      return baseList;
     }
 
     if (editingQuiz && editingQuiz.course_id) {
@@ -1172,16 +1296,23 @@ export default function TeacherManageQuizzes() {
     counts.all = quizzes.length;
     quizzes.forEach((quz) => {
       const matchedCourse = enrichedCourses.find((c) => String(c.id) === String(quz.course_id));
-      const py = matchedCourse?.primaryYear
-        ? String(matchedCourse.primaryYear)
-        : detectStudentYearNum({
-            batch_year: `${quz.course?.course_name || ''} ${
-              quz.course?.course_code || ''
-            } ${quz.title || ''}`,
-          }) || '1';
+      const yearsToCount =
+        Array.isArray(matchedCourse?.enrolledYears) && matchedCourse.enrolledYears.length > 0
+          ? matchedCourse.enrolledYears
+          : matchedCourse?.primaryYear
+          ? [String(matchedCourse.primaryYear)]
+          : (() => {
+              const fallbackY = detectStudentYearNum({
+                batch_year: `${quz.course?.year || ''} ${quz.course?.course_code || ''} ${
+                  quz.course?.course_name || ''
+                }`,
+              });
+              return fallbackY ? [fallbackY] : [];
+            })();
 
-      if (counts[py] !== undefined) counts[py] += 1;
-      else counts['1'] += 1;
+      yearsToCount.forEach((y) => {
+        if (counts[y] !== undefined) counts[y] += 1;
+      });
     });
     return counts;
   }, [quizzes, enrichedCourses]);
@@ -1196,14 +1327,21 @@ export default function TeacherManageQuizzes() {
     return quizzes.filter((quiz) => {
       const matchedCourse = enrichedCourses.find((c) => String(c.id) === String(quiz.course_id));
       if (selectedYear !== 'all') {
-        const quizPrimaryYear = matchedCourse?.primaryYear
-          ? String(matchedCourse.primaryYear)
-          : detectStudentYearNum({
-              batch_year: `${quiz.course?.course_name || ''} ${
-                quiz.course?.course_code || ''
-              } ${quiz.title || ''}`,
-            }) || '1';
-        if (String(quizPrimaryYear) !== String(selectedYear)) return false;
+        const courseYears =
+          Array.isArray(matchedCourse?.enrolledYears) && matchedCourse.enrolledYears.length > 0
+            ? matchedCourse.enrolledYears
+            : matchedCourse?.primaryYear
+            ? [String(matchedCourse.primaryYear)]
+            : (() => {
+                const fallbackY = detectStudentYearNum({
+                  batch_year: `${quiz.course?.year || ''} ${quiz.course?.course_code || ''} ${
+                    quiz.course?.course_name || ''
+                  }`,
+                });
+                return fallbackY ? [fallbackY] : [];
+              })();
+
+        if (!courseYears.includes(String(selectedYear))) return false;
       }
       if (
         selectedYear !== 'all' &&
@@ -1387,10 +1525,12 @@ export default function TeacherManageQuizzes() {
 
   const handleInputChange = (e) => {
     const { name, value } = e.target;
+    if (formError) setFormError('');
     setFormData((prev) => ({ ...prev, [name]: value }));
   };
 
   const openAddModal = () => {
+    setFormError('');
     setEditingQuiz(null);
     const defaultCourseId =
       selectedCourse ||
@@ -1410,6 +1550,8 @@ export default function TeacherManageQuizzes() {
   };
 
   const openEditModal = (quiz) => {
+    if (!quiz || isTempId(quiz.id)) return;
+    setFormError('');
     setEditingQuiz(quiz);
     setFormData({
       course_id: quiz.course_id ? String(quiz.course_id) : '',
@@ -1439,19 +1581,38 @@ export default function TeacherManageQuizzes() {
 
   const handleSubmit = async (e) => {
     e.preventDefault();
-    if (!formData.start_date || !formData.end_date) return;
+    if (isSubmitting) return;
+    setFormError('');
+
+    const cleanTitle = formData.title.trim();
+    if (!cleanTitle || !formData.course_id) {
+      setFormError(
+        t('សូមបំពេញចំណងជើងកម្រងសំណួរ និងជ្រើសរើសមុខវិជ្ជា!', 'Please enter quiz title and select a course!')
+      );
+      return;
+    }
 
     const startMs = toComparableTimeMs(formData.start_date);
     const endMs = toComparableTimeMs(formData.end_date);
-    if (isNaN(startMs) || isNaN(endMs) || endMs <= startMs) return;
+    if (!formData.start_date || !formData.end_date || isNaN(startMs) || isNaN(endMs)) {
+      setFormError(
+        t('សូមជ្រើសរើសថ្ងៃ និងម៉ោងចាប់ផ្ដើម/បញ្ចប់ឱ្យបានត្រឹមត្រូវ!', 'Please select valid start and end dates!')
+      );
+      return;
+    }
+    if (endMs <= startMs) {
+      setFormError(
+        t('ថ្ងៃ និងម៉ោងបញ្ចប់ត្រូវតែធំជាងថ្ងៃ និងម៉ោងចាប់ផ្ដើម!', 'End date & time must be after start date & time!')
+      );
+      return;
+    }
 
-    setIsSubmitting(true);
     const exactStartStr = toBackendDateTime(formData.start_date);
     const exactEndStr = toBackendDateTime(formData.end_date);
 
     const payload = {
       course_id: formData.course_id,
-      title: formData.title.trim(),
+      title: cleanTitle,
       duration: parseInt(formData.duration, 10) || 60,
       total_mark: parseFloat(formData.total_mark) || 20,
       start_date: exactStartStr,
@@ -1461,35 +1622,70 @@ export default function TeacherManageQuizzes() {
     const targetCourse = enrichedCourses.find((c) => String(c.id) === String(formData.course_id));
     const courseName = targetCourse?.course_name || '';
 
-    try {
-      if (editingQuiz) {
-        const res = await api.put(`/teacher/quizzes/${editingQuiz.id}`, payload);
+    const formSnapshot = { ...formData };
+    const editingSnapshot = editingQuiz;
+
+    // ✅ បិទផ្ទាំង Modal ភ្លាមៗក្នុង 0ms
+    setShowAddModal(false);
+    setEditingQuiz(null);
+
+    // ------------------------------------------------------------------
+    // ករណីទី ១៖ កែប្រែកម្រងសំណួរ (0ms Instant Edit)
+    // ------------------------------------------------------------------
+    if (editingSnapshot) {
+      const quizId = editingSnapshot.id;
+      const optimisticUpdated = {
+        ...editingSnapshot,
+        ...payload,
+        start_date: exactStartStr,
+        end_date: exactEndStr,
+        course: targetCourse || editingSnapshot.course,
+      };
+
+      setQuizzes((prev) => {
+        const updated = prev.map((q) =>
+          String(q.id) === String(quizId) ? optimisticUpdated : q
+        );
+        QUIZZES_MEM_CACHE.quizzes = updated;
+        QUIZZES_MEM_CACHE.lastSyncedAt = Date.now();
+        safeSaveQuizzesCache(currentTeacherId, updated);
+        return updated;
+      });
+
+      pendingBgSyncRef.current += 1;
+      try {
+        const res = await api.put(`/teacher/quizzes/${quizId}`, payload);
         const serverData = res.data?.data || res.data?.quiz || res.data;
 
-        setQuizzes((prev) => {
-          const updated = prev.map((q) =>
-            q.id === editingQuiz.id
-              ? {
-                  ...q,
-                  ...(typeof serverData === 'object' ? serverData : {}),
-                  ...payload,
-                  start_date: exactStartStr,
-                  end_date: exactEndStr,
-                  course: targetCourse || q.course,
-                }
-              : q
-          );
-          QUIZZES_MEM_CACHE.quizzes = updated;
-          runWhenIdle(() => {
-            try {
-              const str = JSON.stringify(updated);
-              sessionStorage.setItem(getQuizzesCacheKey(currentTeacherId), str);
-              localStorage.setItem(getQuizzesCacheKey(currentTeacherId), str);
-              localStorage.setItem(CACHE_KEY_SHARED_QUIZZES, str);
-            } catch {}
+        if (serverData && typeof serverData === 'object') {
+          setQuizzes((prev) => {
+            const synced = prev.map((q) =>
+              String(q.id) === String(quizId)
+                ? {
+                    ...q,
+                    ...serverData,
+                    questions: Array.isArray(serverData.questions)
+                      ? serverData.questions
+                      : q.questions,
+                    questions_count:
+                      serverData.questions_count ??
+                      editingSnapshot.questions_count ??
+                      q.questions?.length ??
+                      0,
+                    attempts_count:
+                      serverData.attempts_count ?? editingSnapshot.attempts_count ?? 0,
+                    course: serverData.course || targetCourse || q.course,
+                  }
+                : q
+            );
+            QUIZZES_MEM_CACHE.quizzes = synced;
+            QUIZZES_MEM_CACHE.lastSyncedAt = Date.now();
+            safeSaveQuizzesCache(currentTeacherId, synced);
+            return synced;
           });
-          return updated;
-        });
+        }
+
+        clearStudentQuizCaches();
 
         pushLocalNotification({
           titleKm: 'បានកែប្រែកម្រងសំណួរ',
@@ -1499,65 +1695,118 @@ export default function TeacherManageQuizzes() {
           category: 'quiz',
           link: '/quizzes',
         });
-      } else {
-        const res = await api.post('/teacher/quizzes', payload);
-        const serverData = res.data?.data || res.data?.quiz || res.data;
-        const createdQuiz = {
-          id: Date.now(),
-          questions_count: 0,
-          attempts_count: 0,
-          questions: [],
-          ...(typeof serverData === 'object' ? serverData : {}),
-          ...payload,
-          start_date: exactStartStr,
-          end_date: exactEndStr,
-          course: targetCourse || null,
-        };
-
+      } catch (error) {
+        console.error('Update quiz error:', error);
         setQuizzes((prev) => {
-          const updated = [createdQuiz, ...prev];
-          QUIZZES_MEM_CACHE.quizzes = updated;
-          runWhenIdle(() => {
-            try {
-              const str = JSON.stringify(updated);
-              sessionStorage.setItem(getQuizzesCacheKey(currentTeacherId), str);
-              localStorage.setItem(getQuizzesCacheKey(currentTeacherId), str);
-              localStorage.setItem(CACHE_KEY_SHARED_QUIZZES, str);
-            } catch {}
-          });
-          return updated;
+          const rolledBack = prev.map((q) =>
+            String(q.id) === String(quizId) ? editingSnapshot : q
+          );
+          QUIZZES_MEM_CACHE.quizzes = rolledBack;
+          safeSaveQuizzesCache(currentTeacherId, rolledBack);
+          return rolledBack;
         });
 
-        pushLocalNotification({
-          titleKm: 'បានបង្កើតកម្រងសំណួរថ្មី',
-          titleEn: 'New Quiz Created',
-          descKm: `បានបង្កើតកម្រងសំណួរថ្មី «${payload.title}» (${payload.duration} នាទី | ${payload.total_mark} ពិន្ទុ) សម្រាប់មុខវិជ្ជា «${courseName || '—'}»។`,
-          descEn: `Created new quiz "${payload.title}" (${payload.duration} mins, ${payload.total_mark} pts).`,
-          category: 'quiz',
-          link: '/quizzes',
-        });
+        const errMsg =
+          error.response?.data?.message ||
+          t('មិនអាចកែប្រែកម្រងសំណួរបានទេ សូមព្យាយាមម្ដងទៀត!', 'Could not update quiz, please try again!');
+        setEditingQuiz(editingSnapshot);
+        setFormData(formSnapshot);
+        setFormError(String(errMsg));
+        setShowAddModal(true);
+      } finally {
+        pendingBgSyncRef.current = Math.max(0, pendingBgSyncRef.current - 1);
       }
+      return;
+    }
+
+    // ------------------------------------------------------------------
+    // ករណីទី ២៖ បង្កើតកម្រងសំណួរថ្មី (0ms Instant Create)
+    // ------------------------------------------------------------------
+    const tempId = `temp_quz_${Date.now()}`;
+    const optimisticNew = {
+      id: tempId,
+      questions_count: 0,
+      attempts_count: 0,
+      questions: [],
+      ...payload,
+      start_date: exactStartStr,
+      end_date: exactEndStr,
+      course: targetCourse || null,
+    };
+
+    setQuizzes((prev) => {
+      const updated = [optimisticNew, ...prev];
+      QUIZZES_MEM_CACHE.quizzes = updated;
+      QUIZZES_MEM_CACHE.lastSyncedAt = Date.now();
+      return updated;
+    });
+
+    pendingBgSyncRef.current += 1;
+    try {
+      const res = await api.post('/teacher/quizzes', payload);
+      const serverData = res.data?.data || res.data?.quiz || res.data;
+      const createdQuiz = {
+        ...optimisticNew,
+        ...(serverData && typeof serverData === 'object' ? serverData : {}),
+        questions: Array.isArray(serverData?.questions) ? serverData.questions : [],
+        questions_count: serverData?.questions_count ?? 0,
+        attempts_count: serverData?.attempts_count ?? 0,
+        course: serverData?.course || targetCourse || null,
+      };
+
+      setQuizzes((prev) => {
+        const synced = prev.map((q) => (q.id === tempId ? createdQuiz : q));
+        QUIZZES_MEM_CACHE.quizzes = synced;
+        QUIZZES_MEM_CACHE.lastSyncedAt = Date.now();
+        safeSaveQuizzesCache(currentTeacherId, synced);
+        return synced;
+      });
+      setExpandedQuiz((prev) => (prev === tempId ? createdQuiz.id : prev));
+
       clearStudentQuizCaches();
-      setShowAddModal(false);
-      fetchQuizzes();
+
+      pushLocalNotification({
+        titleKm: 'បានបង្កើតកម្រងសំណួរថ្មី',
+        titleEn: 'New Quiz Created',
+        descKm: `បានបង្កើតកម្រងសំណួរថ្មី «${payload.title}» (${payload.duration} នាទី | ${payload.total_mark} ពិន្ទុ) សម្រាប់មុខវិជ្ជា «${courseName || '—'}»។`,
+        descEn: `Created new quiz "${payload.title}" (${payload.duration} mins, ${payload.total_mark} pts).`,
+        category: 'quiz',
+        link: '/quizzes',
+      });
     } catch (error) {
-      console.error('Submit error:', error);
+      console.error('Create quiz error:', error);
+      setQuizzes((prev) => {
+        const rolledBack = prev.filter((q) => q.id !== tempId);
+        QUIZZES_MEM_CACHE.quizzes = rolledBack;
+        return rolledBack;
+      });
+      setExpandedQuiz((prev) => (prev === tempId ? null : prev));
+
+      const errMsg =
+        error.response?.data?.message ||
+        t('មិនអាចបង្កើតកម្រងសំណួរបានទេ សូមព្យាយាមម្ដងទៀត!', 'Could not create quiz, please try again!');
+      setEditingQuiz(null);
+      setFormData(formSnapshot);
+      setFormError(String(errMsg));
+      setShowAddModal(true);
     } finally {
-      setIsSubmitting(false);
+      pendingBgSyncRef.current = Math.max(0, pendingBgSyncRef.current - 1);
     }
   };
 
   const handleDeleteClick = (quiz) => {
+    if (!quiz || isTempId(quiz.id)) return;
     setSelectedQuiz(quiz);
     setShowDeleteModal(true);
   };
 
   const confirmDelete = async () => {
-    if (!selectedQuiz) return;
+    if (!selectedQuiz || isTempId(selectedQuiz.id)) return;
 
-    const deletedId = selectedQuiz.id;
-    const deletedTitle = selectedQuiz.title;
-    const previousQuizzes = [...quizzes];
+    const targetQuiz = selectedQuiz;
+    const deletedId = targetQuiz.id;
+    const deletedTitle = targetQuiz.title;
+    const originalIndex = quizzes.findIndex((q) => String(q.id) === String(deletedId));
 
     setShowDeleteModal(false);
     setSelectedQuiz(null);
@@ -1565,21 +1814,15 @@ export default function TeacherManageQuizzes() {
     setQuizzes((prev) => {
       const updated = prev.filter((q) => String(q.id) !== String(deletedId));
       QUIZZES_MEM_CACHE.quizzes = updated;
-      runWhenIdle(() => {
-        try {
-          const str = JSON.stringify(updated);
-          sessionStorage.setItem(getQuizzesCacheKey(currentTeacherId), str);
-          localStorage.setItem(getQuizzesCacheKey(currentTeacherId), str);
-          localStorage.setItem(CACHE_KEY_SHARED_QUIZZES, str);
-        } catch {}
-      });
+      QUIZZES_MEM_CACHE.lastSyncedAt = Date.now();
+      safeSaveQuizzesCache(currentTeacherId, updated);
       return updated;
     });
 
+    pendingBgSyncRef.current += 1;
     try {
       await api.delete(`/teacher/quizzes/${deletedId}`);
       clearStudentQuizCaches();
-      await fetchQuizzes();
 
       pushLocalNotification({
         titleKm: 'បានលុបកម្រងសំណួរ',
@@ -1591,12 +1834,23 @@ export default function TeacherManageQuizzes() {
       });
     } catch (error) {
       console.error('Delete quiz error:', error);
-      setQuizzes(previousQuizzes);
-      QUIZZES_MEM_CACHE.quizzes = previousQuizzes;
+      setQuizzes((prev) => {
+        if (prev.some((q) => String(q.id) === String(deletedId))) return prev;
+        const restored = [...prev];
+        const insertAt =
+          originalIndex >= 0 && originalIndex <= restored.length ? originalIndex : 0;
+        restored.splice(insertAt, 0, targetQuiz);
+        QUIZZES_MEM_CACHE.quizzes = restored;
+        safeSaveQuizzesCache(currentTeacherId, restored);
+        return restored;
+      });
+    } finally {
+      pendingBgSyncRef.current = Math.max(0, pendingBgSyncRef.current - 1);
     }
   };
 
   const handleAddQuestion = async (quizId) => {
+    if (isTempId(quizId)) return;
     setQuestionFormError('');
     if (!questionText.trim()) {
       setQuestionFormError(
@@ -1648,6 +1902,15 @@ export default function TeacherManageQuizzes() {
         : { options }),
     };
 
+    const formSnapshot = {
+      questionText,
+      questionType,
+      questionMark,
+      essayModelAnswer,
+      mcqOptions: mcqOptions.map((o) => ({ ...o })),
+      tfCorrect,
+    };
+
     const tempId = `temp_q_${Date.now()}`;
     const optimisticQuestion = {
       id: tempId,
@@ -1662,12 +1925,11 @@ export default function TeacherManageQuizzes() {
           : options,
     };
 
-    const previousQuizzes = [...quizzes];
-    const targetQuiz = quizzes.find((q) => q.id === quizId);
+    const targetQuiz = quizzes.find((q) => String(q.id) === String(quizId));
 
     setQuizzes((prev) => {
       const updated = prev.map((q) => {
-        if (q.id !== quizId) return q;
+        if (String(q.id) !== String(quizId)) return q;
         const nextQuestions = [
           ...(Array.isArray(q.questions) ? q.questions : []),
           optimisticQuestion,
@@ -1675,6 +1937,7 @@ export default function TeacherManageQuizzes() {
         return { ...q, questions: nextQuestions, questions_count: nextQuestions.length };
       });
       QUIZZES_MEM_CACHE.quizzes = updated;
+      QUIZZES_MEM_CACHE.lastSyncedAt = Date.now();
       return updated;
     });
 
@@ -1688,6 +1951,7 @@ export default function TeacherManageQuizzes() {
       { option_text: '', is_correct: false },
     ]);
 
+    pendingBgSyncRef.current += 1;
     try {
       const res = await api.post(`/teacher/quizzes/${quizId}/questions`, payload);
       const savedQuestion = res.data?.question || res.data?.data || res.data;
@@ -1695,17 +1959,19 @@ export default function TeacherManageQuizzes() {
       if (savedQuestion && savedQuestion.id) {
         setQuizzes((prev) => {
           const updated = prev.map((q) => {
-            if (q.id !== quizId) return q;
+            if (String(q.id) !== String(quizId)) return q;
             const nextQuestions = (q.questions || []).map((item) =>
               item.id === tempId ? { ...optimisticQuestion, ...savedQuestion } : item
             );
-            return { ...q, questions: nextQuestions };
+            return { ...q, questions: nextQuestions, questions_count: nextQuestions.length };
           });
           QUIZZES_MEM_CACHE.quizzes = updated;
+          QUIZZES_MEM_CACHE.lastSyncedAt = Date.now();
+          safeSaveQuizzesCache(currentTeacherId, updated);
           return updated;
         });
       } else {
-        fetchQuizzes();
+        await fetchQuizzes();
       }
 
       clearStudentQuizCaches();
@@ -1713,19 +1979,34 @@ export default function TeacherManageQuizzes() {
       pushLocalNotification({
         titleKm: 'បានបន្ថែមសំណួរថ្មីក្នុងកម្រងសំណួរ',
         titleEn: 'New Question Added',
-        descKm: `បានបន្ថែមសំណួរប្រភេទ ${questionType} (${payload.mark} ពិន្ទុ) ទៅក្នុងកម្រងសំណួរ «${targetQuiz?.title || ''}»។`,
-        descEn: `Added a new ${questionType} question (${payload.mark} pts) to "${targetQuiz?.title || ''}".`,
+        descKm: `បានបន្ថែមសំណួរប្រភេទ ${payload.question_type} (${payload.mark} ពិន្ទុ) ទៅក្នុងកម្រងសំណួរ «${targetQuiz?.title || ''}»។`,
+        descEn: `Added a new ${payload.question_type} question (${payload.mark} pts) to "${targetQuiz?.title || ''}".`,
         category: 'quiz',
         link: '/quizzes',
       });
     } catch (error) {
       console.error('Add question error:', error);
-      setQuizzes(previousQuizzes);
-      QUIZZES_MEM_CACHE.quizzes = previousQuizzes;
+      setQuizzes((prev) => {
+        const rolledBack = prev.map((q) => {
+          if (String(q.id) !== String(quizId)) return q;
+          const nextQuestions = (q.questions || []).filter((item) => item.id !== tempId);
+          return { ...q, questions: nextQuestions, questions_count: nextQuestions.length };
+        });
+        QUIZZES_MEM_CACHE.quizzes = rolledBack;
+        return rolledBack;
+      });
+      setQuestionText(formSnapshot.questionText);
+      setQuestionType(formSnapshot.questionType);
+      setQuestionMark(formSnapshot.questionMark);
+      setEssayModelAnswer(formSnapshot.essayModelAnswer);
+      setMcqOptions(formSnapshot.mcqOptions);
+      setTfCorrect(formSnapshot.tfCorrect);
       setQuestionFormError(
         error.response?.data?.message ||
           t('មិនអាចបន្ថែមសំណួរបានទេ សូមពិនិត្យម្ដងទៀត!', 'Failed to add question!')
       );
+    } finally {
+      pendingBgSyncRef.current = Math.max(0, pendingBgSyncRef.current - 1);
     }
   };
 
@@ -1742,43 +2023,59 @@ export default function TeacherManageQuizzes() {
         ? enteredWeighted20
         : Math.round(((enteredWeighted20 / 20) * rawTotalVal) * 100) / 100;
 
-    setSavingAttemptScoreId(attempt.id);
+    const activeQuiz = viewingQuiz;
+    const previousAttemptSnapshot = { ...attempt };
+
+    const persistQuizResultsAndClearScores = (attemptsList) => {
+      QUIZZES_MEM_CACHE.resultsByQuiz[activeQuiz.id] = attemptsList;
+      runWhenIdle(() => {
+        try {
+          const slimAttemptsStr = JSON.stringify(stripHeavyQuizAttemptsForCache(attemptsList));
+          sessionStorage.setItem(getQuizResultsCacheKey(currentTeacherId, activeQuiz.id), slimAttemptsStr);
+          localStorage.setItem(getQuizResultsCacheKey(currentTeacherId, activeQuiz.id), slimAttemptsStr);
+          if (activeQuiz.course_id) {
+            [
+              `cached_teacher_course_scores_v8_${currentTeacherId}_${activeQuiz.course_id}`,
+              `cached_teacher_course_scores_v9_${currentTeacherId}_${activeQuiz.course_id}`,
+            ].forEach((k) => {
+              try {
+                sessionStorage.removeItem(k);
+                localStorage.removeItem(k);
+              } catch {}
+            });
+          }
+        } catch {}
+      });
+    };
+
+    // ✅ អាប់ដេតពិន្ទុលើអេក្រង់ + បិទប្រអប់កែភ្លាមៗក្នុង 0ms
+    setEditingAttemptId(null);
+    setManualAttemptScore('');
+    const optimisticAttempts = submissions.map((item) =>
+      String(item.id) === String(attempt.id) ? { ...item, score: newRawScore } : item
+    );
+    setSubmissions(optimisticAttempts);
+    persistQuizResultsAndClearScores(optimisticAttempts);
+    setReviewingAttempt((prev) =>
+      prev && String(prev.id) === String(attempt.id) ? { ...prev, score: newRawScore } : prev
+    );
+
+    pendingBgSyncRef.current += 1;
     try {
-      const response = await api.get(`/teacher/quizzes/${viewingQuiz.id}/results`, {
+      const response = await api.get(`/teacher/quizzes/${activeQuiz.id}/results`, {
         params: { attempt_id: attempt.id, manual_score: newRawScore },
       });
       const attemptsData = response.data?.attempts || response.data?.data || response.data || [];
       if (Array.isArray(attemptsData) && attemptsData.length > 0) {
         setSubmissions(attemptsData);
-        QUIZZES_MEM_CACHE.resultsByQuiz[viewingQuiz.id] = attemptsData;
-        if (reviewingAttempt && reviewingAttempt.id === attempt.id) {
-          const updatedAttempt = attemptsData.find((a) => a.id === attempt.id);
-          if (updatedAttempt) setReviewingAttempt(updatedAttempt);
-        }
-      } else {
-        setSubmissions((prev) =>
-          prev.map((item) => (item.id === attempt.id ? { ...item, score: newRawScore } : item))
-        );
-        if (reviewingAttempt && reviewingAttempt.id === attempt.id) {
-          setReviewingAttempt((prev) => (prev ? { ...prev, score: newRawScore } : null));
-        }
-      }
-
-      if (viewingQuiz.course_id) {
-        [
-          `cached_teacher_course_scores_v8_${currentTeacherId}_${viewingQuiz.course_id}`,
-          `cached_teacher_course_scores_v9_${currentTeacherId}_${viewingQuiz.course_id}`,
-        ].forEach((k) => {
-          try {
-            sessionStorage.removeItem(k);
-            localStorage.removeItem(k);
-          } catch {}
+        persistQuizResultsAndClearScores(attemptsData);
+        setReviewingAttempt((prev) => {
+          if (!prev || String(prev.id) !== String(attempt.id)) return prev;
+          return attemptsData.find((a) => String(a.id) === String(attempt.id)) || prev;
         });
       }
 
       clearStudentQuizCaches();
-      setEditingAttemptId(null);
-      setManualAttemptScore('');
 
       pushLocalNotification({
         titleKm: 'បានរក្សាទុកពិន្ទុកម្រងសំណួរ',
@@ -1790,33 +2087,63 @@ export default function TeacherManageQuizzes() {
       });
     } catch (error) {
       console.error('Error saving manual quiz score:', error);
+      // ❌ បើ Server បរាជ័យ -> ត្រឡប់ពិន្ទុដើមវិញ
+      setSubmissions((prev) => {
+        const rolledBack = prev.map((item) =>
+          String(item.id) === String(attempt.id) ? previousAttemptSnapshot : item
+        );
+        persistQuizResultsAndClearScores(rolledBack);
+        return rolledBack;
+      });
+      setReviewingAttempt((prev) =>
+        prev && String(prev.id) === String(attempt.id) ? previousAttemptSnapshot : prev
+      );
     } finally {
-      setSavingAttemptScoreId(null);
+      pendingBgSyncRef.current = Math.max(0, pendingBgSyncRef.current - 1);
     }
   };
 
   const handleDeleteQuestionClick = (question) => {
+    if (!question || isTempId(question.id)) return;
     setDeleteQuestionTarget(question);
   };
 
   const confirmDeleteQuestion = async () => {
-    if (!deleteQuestionTarget) return;
+    if (!deleteQuestionTarget || isTempId(deleteQuestionTarget.id)) return;
 
-    const questionId = deleteQuestionTarget.id;
-    const deletedQText = deleteQuestionTarget.question_text;
-    const previousQuizzes = [...quizzes];
+    const targetQuestion = deleteQuestionTarget;
+    const questionId = targetQuestion.id;
+    const deletedQText = targetQuestion.question_text;
+
+    let parentQuizId = null;
+    let originalQIndex = -1;
+    for (const q of quizzes) {
+      if (Array.isArray(q.questions)) {
+        const idx = q.questions.findIndex((item) => String(item.id) === String(questionId));
+        if (idx !== -1) {
+          parentQuizId = q.id;
+          originalQIndex = idx;
+          break;
+        }
+      }
+    }
+
     setDeleteQuestionTarget(null);
 
     setQuizzes((prev) => {
       const updated = prev.map((q) => {
         if (!Array.isArray(q.questions)) return q;
         const filteredQs = q.questions.filter((item) => String(item.id) !== String(questionId));
+        if (filteredQs.length === q.questions.length) return q;
         return { ...q, questions: filteredQs, questions_count: filteredQs.length };
       });
       QUIZZES_MEM_CACHE.quizzes = updated;
+      QUIZZES_MEM_CACHE.lastSyncedAt = Date.now();
+      safeSaveQuizzesCache(currentTeacherId, updated);
       return updated;
     });
 
+    pendingBgSyncRef.current += 1;
     try {
       try {
         await api.delete(`/teacher/quizzes/questions/${questionId}`);
@@ -1829,7 +2156,6 @@ export default function TeacherManageQuizzes() {
       }
 
       clearStudentQuizCaches();
-      await fetchQuizzes();
 
       pushLocalNotification({
         titleKm: 'បានលុបសំណួរចេញពីកម្រងសំណួរ',
@@ -1841,8 +2167,26 @@ export default function TeacherManageQuizzes() {
       });
     } catch (error) {
       console.error('Delete question error:', error);
-      setQuizzes(previousQuizzes);
-      QUIZZES_MEM_CACHE.quizzes = previousQuizzes;
+      if (parentQuizId !== null) {
+        setQuizzes((prev) => {
+          const restored = prev.map((q) => {
+            if (String(q.id) !== String(parentQuizId)) return q;
+            const currentQs = Array.isArray(q.questions) ? [...q.questions] : [];
+            if (currentQs.some((item) => String(item.id) === String(questionId))) return q;
+            const insertAt =
+              originalQIndex >= 0 && originalQIndex <= currentQs.length
+                ? originalQIndex
+                : currentQs.length;
+            currentQs.splice(insertAt, 0, targetQuestion);
+            return { ...q, questions: currentQs, questions_count: currentQs.length };
+          });
+          QUIZZES_MEM_CACHE.quizzes = restored;
+          safeSaveQuizzesCache(currentTeacherId, restored);
+          return restored;
+        });
+      }
+    } finally {
+      pendingBgSyncRef.current = Math.max(0, pendingBgSyncRef.current - 1);
     }
   };
 
@@ -1879,7 +2223,7 @@ export default function TeacherManageQuizzes() {
   const handleSmartFileUpload = async (e) => {
     const file = e.target.files?.[0];
     if (!file) return;
-
+    e.target.value = '';
     setImportFile(file);
     setImportError('');
     setIsParsingFile(true);
@@ -2199,8 +2543,27 @@ export default function TeacherManageQuizzes() {
         ],
       };
 
-      await api.post('/teacher/quizzes/import', payload);
+      const res = await api.post('/teacher/quizzes/import', payload);
+      const importedList = Array.isArray(res.data?.quizzes) ? res.data.quizzes : [];
       clearStudentQuizCaches();
+
+      if (importedList.length > 0) {
+        const normalizedImported = importedList.map((q) => ({
+          ...q,
+          questions_count: q.questions_count ?? q.questions?.length ?? 0,
+          attempts_count: q.attempts_count ?? 0,
+          course: q.course || courseObj || null,
+        }));
+        setQuizzes((prev) => {
+          const updated = [...normalizedImported, ...prev];
+          QUIZZES_MEM_CACHE.quizzes = updated;
+          QUIZZES_MEM_CACHE.lastSyncedAt = Date.now();
+          safeSaveQuizzesCache(currentTeacherId, updated);
+          return updated;
+        });
+      } else {
+        await fetchQuizzes();
+      }
 
       pushLocalNotification({
         titleKm: 'បាននាំចូលកម្រងសំណួរថ្មី',
@@ -2212,7 +2575,6 @@ export default function TeacherManageQuizzes() {
       });
 
       resetImportModal();
-      await fetchQuizzes();
     } catch (error) {
       console.error('Import error:', error);
       setImportError(
@@ -2228,6 +2590,7 @@ export default function TeacherManageQuizzes() {
   // 📌 លទ្ធផលប្រឡងសិស្ស និង Export Excel
   // ============================================================================
   const openSubmissionsModal = async (quiz) => {
+    if (!quiz || isTempId(quiz.id)) return;
     setViewingQuiz(quiz);
     setShowSubmissionsModal(true);
     setSubmissionSearch('');
@@ -3470,7 +3833,7 @@ export default function TeacherManageQuizzes() {
               </h2>
               <button
                 type="button"
-                onClick={() => setShowAddModal(false)}
+                onClick={() => { setShowAddModal(false); setFormError(''); }}
                 className="quz-close-btn p-2 text-gray-400 hover:text-gray-600 hover:bg-gray-200 rounded-xl transition-all bg-white border border-gray-200 cursor-pointer"
               >
                 <XMarkIcon className="h-5 w-5" />
@@ -3483,6 +3846,12 @@ export default function TeacherManageQuizzes() {
               className="flex flex-col flex-1 overflow-hidden"
             >
               <div className="p-6 sm:p-7 overflow-y-auto flex-1 space-y-5">
+                {formError && (
+                  <div className="quz-pill-rose p-3.5 bg-rose-50 border border-rose-200 rounded-xl flex items-start gap-2.5 text-rose-600">
+                    <ExclamationTriangleIcon className="h-5 w-5 shrink-0 mt-0.5" />
+                    <p className="text-xs font-bold leading-relaxed">{formError}</p>
+                  </div>
+                )}
                 <div>
                   <label className="quz-label block text-sm font-bold text-gray-700 mb-1.5">
                     {t('ចំណងជើងកម្រងសំណួរ', 'Quiz Title')} <span className="text-rose-500">*</span>
@@ -3591,7 +3960,7 @@ export default function TeacherManageQuizzes() {
               <div className="quz-modal-bar p-6 sm:p-7 border-t border-gray-100 bg-gray-50/50 flex justify-end space-x-3 shrink-0">
                 <button
                   type="button"
-                  onClick={() => setShowAddModal(false)}
+                  onClick={() => { setShowAddModal(false); setFormError(''); }}
                   className="quz-close-btn px-6 py-3 text-sm font-bold text-gray-700 bg-white border border-gray-200 rounded-xl hover:bg-gray-100 transition-all cursor-pointer"
                 >
                   {t('បោះបង់', 'Cancel')}
