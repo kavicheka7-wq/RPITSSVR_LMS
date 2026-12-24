@@ -114,7 +114,10 @@ const sortCoursesOldestFirst = (list) => {
 const pushLocalNotification = (notif) => {
   try {
     const userObjStr =
-      localStorage.getItem('auth_user') || localStorage.getItem('user');
+      sessionStorage.getItem('auth_user') ||
+      sessionStorage.getItem('user') ||
+      localStorage.getItem('auth_user') ||
+      localStorage.getItem('user');
     let uid = 'default';
     let role = 'teacher';
     if (userObjStr) {
@@ -257,7 +260,7 @@ const TeacherManageCourses = () => {
         if (
           TEACHER_COURSES_MEM_CACHE.uid === currentTeacherId &&
           cachedForUser.length > 0 &&
-          now - TEACHER_COURSES_MEM_CACHE.lastSyncedAt < 2000
+          now - TEACHER_COURSES_MEM_CACHE.lastSyncedAt < 10000
         ) {
           return;
         }
@@ -273,6 +276,9 @@ const TeacherManageCourses = () => {
         const response = await api.get('/teacher/courses', {
           signal: controller.signal,
         });
+        if (controller.signal.aborted || response.data?.error_debug) {
+      return;
+    }
         const rawData = response.data?.data ?? response.data ?? [];
         const coursesData = Array.isArray(rawData)
           ? rawData
@@ -310,7 +316,7 @@ const TeacherManageCourses = () => {
     const handleVisibilityOrFocus = () => {
       if (
         document.visibilityState === 'visible' &&
-        Date.now() - TEACHER_COURSES_MEM_CACHE.lastSyncedAt > 2000
+        Date.now() - TEACHER_COURSES_MEM_CACHE.lastSyncedAt > 5000
       ) {
         fetchCourses(true);
       }
@@ -320,7 +326,7 @@ const TeacherManageCourses = () => {
       if (document.visibilityState === 'visible') {
         fetchCourses(true);
       }
-    }, 10000);
+    }, 60000);
 
     window.addEventListener('focus', handleVisibilityOrFocus);
     document.addEventListener('visibilitychange', handleVisibilityOrFocus);
@@ -773,7 +779,7 @@ const TeacherManageCourses = () => {
                     <th className="px-5 lg:px-6 py-4 text-left text-[11px] font-bold text-gray-500 uppercase tracking-wider w-14 whitespace-nowrap">
                       {t('ល.រ', 'No')}
                     </th>
-                    <th className="px-5 lg:px-6 py-4 text-left text-[11px] font-bold text-gray-500 uppercase tracking-wider whitespace-nowrap sticky left-0 bg-inherit z-10">
+                    <th className="px-5 lg:px-6 py-4 text-left text-[11px] font-bold text-gray-500 uppercase tracking-wider whitespace-nowrap tc-sticky-cell sticky left-0 bg-gray-50 z-20">
                       {t('មុខវិជ្ជា', 'Course')}
                     </th>
                     <th className="px-5 lg:px-6 py-4 text-left text-[11px] font-bold text-gray-500 uppercase tracking-wider whitespace-nowrap">
@@ -801,7 +807,7 @@ const TeacherManageCourses = () => {
                         <td className="tc-text-secondary px-5 lg:px-6 py-4 whitespace-nowrap text-sm font-bold text-gray-400">
                           {index + 1}
                         </td>
-                        <td className="px-5 lg:px-6 py-4 sticky left-0 bg-inherit z-10">
+                        <td className="px-5 lg:px-6 py-4 tc-sticky-cell tc-sticky-cell sticky left-0 bg-white z-10">
                           <div className="flex items-center gap-3.5">
                             <div
                               className={`course-icon-box ${theme.iconClass} h-10 w-10 rounded-xl flex items-center justify-center font-medium text-sm border shadow-2xs shrink-0 transition-colors`}
@@ -1029,7 +1035,12 @@ const TeacherManageCourses = () => {
         html.dark .course-theme-amber { background-color: rgba(245, 158, 11, 0.15) !important; color: #fbbf24 !important; border-color: rgba(245, 158, 11, 0.3) !important; }
         html.dark .course-theme-rose { background-color: rgba(244, 63, 94, 0.15) !important; color: #fb7185 !important; border-color: rgba(244, 63, 94, 0.3) !important; }
         html.dark .course-theme-cyan { background-color: rgba(6, 182, 212, 0.15) !important; color: #22d3ee !important; border-color: rgba(6, 182, 212, 0.3) !important; }
-
+        html.dark .tc-sticky-cell {
+          background-color: #1e293b !important;
+        }
+        html.dark .tc-table-head .tc-sticky-cell {
+          background-color: #0f172a !important;
+        }
         html.dark .course-static-badge {
           background-color: #0f172a !important;
           color: #cbd5e1 !important;

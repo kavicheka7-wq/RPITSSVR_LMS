@@ -110,6 +110,7 @@ private function buildCourseYearsMap(array $courseIds): array
     if ($enrollments->isEmpty()) return [];
 
     $rawIds = $enrollments->pluck('student_id')->filter()->map(fn ($id) => (int) $id)->unique()->values()->all();
+    if (empty($rawIds)) return [];
     $students = DB::table('students')
         ->select('id', 'user_id', 'batch_year', 'student_code')
         ->whereIn('user_id', $rawIds)
@@ -209,13 +210,21 @@ private function formatCourseItem(Course $course, ?array $yearMeta = null): arra
             $deptFilter = (string) $request->input('department_id', '');
             $searchFilter = trim((string) $request->input('search', ''));
 
-            // ✅ ប្រើ Cache រយៈពេល ២០ វិនាទី ការពារករណីគណនីតែមួយ Login ២-៣ នាក់ព្រមគ្នា មិនឱ្យរត់ Query ជាន់គ្នាគាំង Server
+            // ✅ ប្រើ Cache រយៈពេល 5 វិនាទី ការពារករណីគណនីតែមួយ Login ២-៣ នាក់ព្រមគ្នា មិនឱ្យរត់ Query ជាន់គ្នាគាំង Server
             $cacheKey = 'teacher_courses_fast_v3_' . $user->id . '_' . md5($deptFilter . '|' . $searchFilter);
 
             $payload = Cache::remember($cacheKey, 5, function () use ($user, $teacher, $teacherIds, $deptFilter, $searchFilter) {
                 $query = Course::with(['department:id,department_name'])
                     ->withCount([
-                        'enrollments as students_count',
+                       'enrollments as students_count' => function ($q) {
+                            $q->where(function ($sub) {
+                                $sub->whereNull('status')
+                                    ->orWhere('status', '')
+                                    ->orWhereNotIn(DB::raw('LOWER(TRIM(status))'), [
+                                        'inactive', 'dropped', 'cancelled', 'canceled', 'withdrawn', 'rejected',
+                                    ]);
+                            });
+                        },
                         'lessons',
                         'assignments',
                         'quizzes',
@@ -287,7 +296,15 @@ private function formatCourseItem(Course $course, ?array $yearMeta = null): arra
 
             $course = Course::with(['department:id,department_name'])
                 ->withCount([
-                    'enrollments as students_count',
+                    'enrollments as students_count' => function ($q) {
+                            $q->where(function ($sub) {
+                                $sub->whereNull('status')
+                                    ->orWhere('status', '')
+                                    ->orWhereNotIn(DB::raw('LOWER(TRIM(status))'), [
+                                        'inactive', 'dropped', 'cancelled', 'canceled', 'withdrawn', 'rejected',
+                                    ]);
+                            });
+                        },
                     'lessons',
                     'assignments',
                     'quizzes',
@@ -295,8 +312,10 @@ private function formatCourseItem(Course $course, ?array $yearMeta = null): arra
                 ->whereIn('teacher_id', $teacherIds)
                 ->findOrFail($courseId);
 
+            $yearMap = $this->buildCourseYearsMap([(int) $course->id]);
+
             return response()->json([
-                'data' => $this->formatCourseItem($course),
+                'data' => $this->formatCourseItem($course, $yearMap[(int) $course->id] ?? null),
                 'message' => 'បានទាញយកព័ត៌មានមុខវិជ្ជាដោយជោគជ័យ',
             ]);
         } catch (ModelNotFoundException $e) {
@@ -390,7 +409,15 @@ private function formatCourseItem(Course $course, ?array $yearMeta = null): arra
 
             $courses = Course::with(['department:id,department_name'])
                 ->withCount([
-                    'enrollments as students_count',
+                   'enrollments as students_count' => function ($q) {
+                            $q->where(function ($sub) {
+                                $sub->whereNull('status')
+                                    ->orWhere('status', '')
+                                    ->orWhereNotIn(DB::raw('LOWER(TRIM(status))'), [
+                                        'inactive', 'dropped', 'cancelled', 'canceled', 'withdrawn', 'rejected',
+                                    ]);
+                            });
+                        },
                     'lessons',
                     'assignments',
                     'quizzes',
@@ -407,7 +434,12 @@ private function formatCourseItem(Course $course, ?array $yearMeta = null): arra
                 ->orderBy('course_name')
                 ->get();
 
-            $coursesData = $courses->map(fn ($course) => $this->formatCourseItem($course));
+           $courseYearsMap = $this->buildCourseYearsMap(
+                $courses->pluck('id')->map(fn ($id) => (int) $id)->all()
+            );
+            $coursesData = $courses->map(
+                fn ($course) => $this->formatCourseItem($course, $courseYearsMap[(int) $course->id] ?? null)
+            );
 
             return response()->json([
                 'data' => $coursesData->values()->all(),
@@ -421,6 +453,7 @@ private function formatCourseItem(Course $course, ?array $yearMeta = null): arra
                 'data' => [],
                 'total' => 0,
                 'message' => 'មានបញ្ហាក្នុងការស្វែងរកមុខវិជ្ជា',
+                'error_debug' => $e->getMessage(),
             ], 200);
         }
     }
