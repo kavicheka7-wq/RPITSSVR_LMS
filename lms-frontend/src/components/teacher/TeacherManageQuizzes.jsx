@@ -462,34 +462,73 @@ const KHMER_OPT_TO_LATIN = { 'ក': 'A', 'ខ': 'B', 'គ': 'C', 'ឃ': 'D' };
 const parseSmartQuestionsFromText = (rawText) => {
   if (!rawText || !rawText.trim()) return [];
 
-  const lines = rawText
+  // ១. សម្អាតតួអក្សរដកឃ្លាឥតឃើញរបស់ក្ដារចុចខ្មែរ (\u200B-\u200D, \uFEFF) និង NBSP (\u00A0)
+  const cleanedRaw = rawText
+    .replace(/[\u200B-\u200D\uFEFF]/g, '')
+    .replace(/\u00A0/g, ' ')
     .replace(/\r\n/g, '\n')
-    .split('\n')
-    .map((l) => l.trim());
+    .replace(/\r/g, '\n');
 
+  // ២. បំបែកបន្ទាត់ និងគាំទ្រករណីជម្រើស A. B. C. D. នៅលើបន្ទាត់តែមួយ (Tab ឬដកឃ្លា >= 2)
+  const lines = [];
+  for (const rawLine of cleanedRaw.split('\n')) {
+    const trimmed = rawLine.trim();
+    if (!trimmed) {
+      lines.push('');
+      continue;
+    }
+    if (/^[A-Da-dកខគឃ][\.\)\:៖]/.test(trimmed)) {
+      const splitOpts = trimmed
+        .split(/(?:\t+|\s{2,})(?=[A-Da-dកខគឃ][\.\)\:៖]\s*)/)
+        .map((s) => s.trim())
+        .filter(Boolean);
+      lines.push(...splitOpts);
+    } else {
+      lines.push(trimmed);
+    }
+  }
+
+  const optLineRe = /^([A-Da-dកខគឃ])[\.\)\:៖]\s*(.+)$/;
+  const ansLineRe = /^(?:ចម្លើយ(?:\s*ត្រឹមត្រូវ)?|answer|ans)\s*[:៖\-]?\s*(.+)$/i;
+  const numberedQRe =
+    /^(?:សំណួរ\s*(?:ទី)?\s*[\d០-៩]+[\.\)\:៖]?|Q\s*[\d០-៩]+[\.\)\:៖]?|[\d០-៩]+[\.\)\:៖])\s*(.+)$/i;
+
+  // ៣. ចងក្រងប្លុកសំណួរ (ភ្ជាប់ជម្រើស និងចម្លើយចូលសំណួរជានិច្ច ទោះ Word/mammoth មានបន្ទាត់ទទេក្ដី)
   const blocks = [];
   let currentBlock = [];
+  let hadBlankLine = false;
 
   for (const line of lines) {
     if (!line) {
-      if (currentBlock.length > 0) {
-        blocks.push(currentBlock);
-        currentBlock = [];
-      }
+      hadBlankLine = true;
       continue;
     }
-    const isNewQuestionStart =
-      /^(?:សំណួរទី\s*[\d០-៩]+|Q\d+|[\d០-៩]+[\.\)\:])\s+/i.test(line) &&
-      currentBlock.length > 0 &&
-      (currentBlock.some((l) => /^[A-Da-dកខគឃ][\.\)\:]\s+/.test(l)) ||
-        currentBlock.some((l) => /^(?:ចម្លើយ|answer|ans)\s*[:៖]?/i.test(l)));
 
-    if (isNewQuestionStart) {
+    const isOpt = optLineRe.test(line);
+    const isAns = ansLineRe.test(line);
+    const isNumberedQ = !isOpt && !isAns && numberedQRe.test(line);
+
+    if (currentBlock.length === 0) {
+      currentBlock.push(line);
+      hadBlankLine = false;
+      continue;
+    }
+
+    if (isOpt || isAns) {
+      currentBlock.push(line);
+      hadBlankLine = false;
+      continue;
+    }
+
+    const blockHasOptOrAns = currentBlock.some((l) => optLineRe.test(l) || ansLineRe.test(l));
+
+    if (isNumberedQ || blockHasOptOrAns || hadBlankLine) {
       blocks.push(currentBlock);
       currentBlock = [line];
     } else {
       currentBlock.push(line);
     }
+    hadBlankLine = false;
   }
   if (currentBlock.length > 0) blocks.push(currentBlock);
 
@@ -500,13 +539,13 @@ const parseSmartQuestionsFromText = (rawText) => {
       let detectedAnswer = '';
 
       blockLines.forEach((line) => {
-        const ansMatch = line.match(/^(?:ចម្លើយ|answer|ans)\s*[:៖]?\s*(.+)$/i);
+        const ansMatch = line.match(ansLineRe);
         if (ansMatch) {
           detectedAnswer = ansMatch[1].trim();
           return;
         }
 
-        const optMatch = line.match(/^([A-Da-dកខគឃ])[\.\)\:]\s*(.+)$/);
+        const optMatch = line.match(optLineRe);
         if (optMatch) {
           let optText = optMatch[2].trim();
           let isMarkedCorrect = false;
@@ -537,7 +576,10 @@ const parseSmartQuestionsFromText = (rawText) => {
 
       const cleanQuestionText = questionLines
         .join(' ')
-        .replace(/^(?:សំណួរទី\s*[\d០-៩]+|Q\d+|[\d០-៩]+[\.\)\:])\s*/i, '')
+        .replace(
+          /^(?:សំណួរ\s*(?:ទី)?\s*[\d០-៩]+[\.\)\:៖]?|Q\s*[\d០-៩]+[\.\)\:៖]?|[\d០-៩]+[\.\)\:៖])\s*/i,
+          ''
+        )
         .trim();
 
       if (!cleanQuestionText) return null;
@@ -553,13 +595,18 @@ const parseSmartQuestionsFromText = (rawText) => {
           lowerOpts.some((t) => t.includes('false') || t.includes('មិនពិត'));
 
         questionType = isTf ? 'TrueFalse' : 'MCQ';
-        const ansClean = detectedAnswer.replace(/[\.\)\:]+$/, '').trim();
+        const ansClean = detectedAnswer.replace(/[\.\)\:៖]+$/, '').trim();
+        const leadingLetterMatch = ansClean.match(/^([A-Da-dកខគឃ])(?:[\.\)\:៖]\s*|$)/);
+        const leadingLetter = leadingLetterMatch
+          ? (KHMER_OPT_TO_LATIN[leadingLetterMatch[1]] || leadingLetterMatch[1]).toUpperCase()
+          : '';
         const ansUpper = (KHMER_OPT_TO_LATIN[ansClean] || ansClean).toUpperCase();
 
         finalOptions = options.map((o) => ({
           option_text: o.option_text,
           is_correct:
             o.is_correct ||
+            (leadingLetter !== '' && leadingLetter === o.letter) ||
             (ansUpper !== '' &&
               (ansUpper === o.letter ||
                 ansClean === o.rawLetter ||
@@ -567,12 +614,14 @@ const parseSmartQuestionsFromText = (rawText) => {
         }));
       } else if (
         /\(ពិត\/មិនពិត\)|\(true\/false\)|ពិត\s*ឬ\s*មិនពិត/i.test(cleanQuestionText) ||
-        /^(true|false|ពិត|មិនពិត)$/i.test(detectedAnswer)
+        /^(true|false|ពិត(?:\s*\(true\))?|មិនពិត(?:\s*\(false\))?)$/i.test(detectedAnswer)
       ) {
         questionType = 'TrueFalse';
         const ansLow = detectedAnswer.toLowerCase();
-        const isTrue = ansLow === 'true' || ansLow === 'ពិត' || ansLow === 't';
-        const isFalse = ansLow === 'false' || ansLow === 'មិនពិត' || ansLow === 'f';
+        const isFalse =
+          ansLow.includes('មិនពិត') || ansLow.startsWith('false') || ansLow === 'f';
+        const isTrue =
+          !isFalse && (ansLow.includes('ពិត') || ansLow.startsWith('true') || ansLow === 't');
         finalOptions = [
           { option_text: 'ពិត (True)', is_correct: isTrue },
           { option_text: 'មិនពិត (False)', is_correct: isFalse },
@@ -2326,7 +2375,8 @@ export default function TeacherManageQuizzes() {
       }
       // ២. ឯកសារ Word (.docx)
       else if (ext === 'docx') {
-        const mammoth = await import('mammoth');
+        const mammothMod = await import('mammoth');
+        const mammoth = mammothMod?.default || mammothMod;
         const result = await mammoth.extractRawText({ arrayBuffer: buffer });
         const extractedText = result?.value || '';
         const parsed = parseSmartQuestionsFromText(extractedText);
@@ -2512,11 +2562,28 @@ export default function TeacherManageQuizzes() {
     const targetCourse =
       importCourseId ||
       (modalAvailableCourses.length > 0 ? String(modalAvailableCourses[0].id) : '');
-    if (!targetCourse) return;
+    if (!targetCourse) {
+      setImportError(t('សូមជ្រើសរើសមុខវិជ្ជាជាមុនសិន!', 'Please select a course first!'));
+      return;
+    }
 
     if (!importTitle.trim()) {
       setImportError(t('សូមបញ្ចូលចំណងជើងកម្រងសំណួរ!', 'Please enter a quiz title!'));
       return;
+    }
+
+    if (importStartDate && importEndDate) {
+      const startMs = toComparableTimeMs(importStartDate);
+      const endMs = toComparableTimeMs(importEndDate);
+      if (!isNaN(startMs) && !isNaN(endMs) && endMs <= startMs) {
+        setImportError(
+          t(
+            'ថ្ងៃ និងម៉ោងបញ្ចប់ត្រូវតែធំជាងថ្ងៃ និងម៉ោងចាប់ផ្ដើម!',
+            'End date & time must be after start date & time!'
+          )
+        );
+        return;
+      }
     }
 
     const courseObj = enrichedCourses.find((c) => String(c.id) === String(targetCourse));

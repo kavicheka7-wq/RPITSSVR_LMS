@@ -40,6 +40,7 @@ class TeacherController extends Controller
     private bool $teacherResolved = false;
     private static array $columnCache = [];
     private static bool $assignmentSchemaChecked = false;
+    private static bool $questionSchemaChecked = false;
 
     /**
      * ✅ ឆែកជួរឈរ Database តាម Cache ២៤ ម៉ោង (មិនរត់ Query ឆែក Schema គ្រប់ Request ទេ)
@@ -91,6 +92,28 @@ class TeacherController extends Controller
         });
 
         self::$assignmentSchemaChecked = true;
+    }
+
+    /**
+     * ✅ ធានាថាតារាង questions គាំទ្រប្រភេទ 'Essay' តែ ១ ដងគត់ (ហៅមុន DB::transaction ការពារ implicit commit)
+     */
+    private function ensureQuestionTypeSupportsEssayOnce(): void
+    {
+        if (self::$questionSchemaChecked) {
+            return;
+        }
+
+        Cache::rememberForever('lms_question_type_varchar_ready_v1', function () {
+            try {
+                if (Schema::hasTable('questions') && Schema::hasColumn('questions', 'question_type')) {
+                    DB::statement("ALTER TABLE questions MODIFY COLUMN question_type VARCHAR(50) NOT NULL DEFAULT 'MCQ'");
+                }
+            } catch (\Throwable $e) {
+            }
+            return true;
+        });
+
+        self::$questionSchemaChecked = true;
     }
 
     private function resolveCurrentTeacher(): ?Teacher
@@ -2115,9 +2138,15 @@ class TeacherController extends Controller
                 'quizzes.*.questions.*.options' => 'nullable|array',
             ]);
 
+            // ✅ ធានា Schema មុនចូល DB::transaction (កុំឱ្យ ALTER TABLE បង្ក implicit commit)
+            $this->ensureQuestionTypeSupportsEssayOnce();
+            $hasOptTimestamps = $this->hasColumnCached('question_options', 'created_at');
+
             $importedQuizzes = [];
 
-            DB::transaction(function () use ($validated, &$importedQuizzes) {
+            DB::transaction(function () use ($validated, $hasOptTimestamps, &$importedQuizzes) {
+                $now = now();
+
                 foreach ($validated['quizzes'] as $quizData) {
                     $courseId = $quizData['course_id'] ?? $validated['course_id'] ?? null;
                     if (!$courseId) {
@@ -2126,7 +2155,6 @@ class TeacherController extends Controller
 
                     $this->findAuthorizedCourse($courseId);
 
-                    // ✅ ដោះស្រាយបញ្ហា Timezone៖ រក្សាទុកម៉ោងពិតប្រាកដដែល Frontend ផ្ញើមក ឬបង្កើតម៉ោង Local ថ្មី
                     $startDate = !empty($quizData['start_date'])
                         ? $quizData['start_date']
                         : now()->timezone('Asia/Phnom_Penh')->format('Y-m-d H:i:s');
@@ -2136,46 +2164,50 @@ class TeacherController extends Controller
 
                     $quiz = Quiz::create([
                         'course_id' => $courseId,
-                        'title' => $quizData['title'],
+                        'title' => trim($quizData['title']),
                         'duration' => $quizData['duration'] ?? 30,
                         'total_mark' => $quizData['total_mark'] ?? 20,
                         'start_date' => $startDate,
                         'end_date' => $endDate,
                     ]);
 
+                    $optionsToInsert = [];
+
                     if (isset($quizData['questions']) && is_array($quizData['questions'])) {
                         foreach ($quizData['questions'] as $qData) {
                             $qType = $qData['question_type'] ?? 'MCQ';
-                            try {
-                                $question = Question::create([
-                                    'quiz_id' => $quiz->id,
-                                    'question_text' => trim($qData['question_text']),
-                                    'question_type' => $qType,
-                                    'mark' => $qData['mark'] ?? 1,
-                                ]);
-                            } catch (\Illuminate\Database\QueryException $qe) {
-                                DB::statement("ALTER TABLE questions MODIFY COLUMN question_type VARCHAR(50) NOT NULL DEFAULT 'MCQ'");
-                                $question = Question::create([
-                                    'quiz_id' => $quiz->id,
-                                    'question_text' => trim($qData['question_text']),
-                                    'question_type' => $qType,
-                                    'mark' => $qData['mark'] ?? 1,
-                                ]);
-                            }
+                            $question = Question::create([
+                                'quiz_id' => $quiz->id,
+                                'question_text' => trim($qData['question_text']),
+                                'question_type' => $qType,
+                                'mark' => $qData['mark'] ?? 1,
+                            ]);
 
                             if ($qType !== 'Essay' && isset($qData['options']) && is_array($qData['options'])) {
                                 foreach ($qData['options'] as $opt) {
-                                    QuestionOption::create([
+                                    $row = [
                                         'question_id' => $question->id,
-                                        'option_text' => $opt['option_text'] ?? '',
-                                        'is_correct' => filter_var($opt['is_correct'] ?? false, FILTER_VALIDATE_BOOLEAN),
-                                    ]);
+                                        'option_text' => (string) ($opt['option_text'] ?? ''),
+                                        'is_correct' => filter_var($opt['is_correct'] ?? false, FILTER_VALIDATE_BOOLEAN) ? 1 : 0,
+                                    ];
+                                    if ($hasOptTimestamps) {
+                                        $row['created_at'] = $now;
+                                        $row['updated_at'] = $now;
+                                    }
+                                    $optionsToInsert[] = $row;
                                 }
                             }
                         }
                     }
 
-                    $importedQuizzes[] = $quiz->load(['course', 'questions.options']);
+                    // ✅ បញ្ចូលជម្រើសចម្លើយទាំងអស់ក្នុង ១ Query ជំនួសឱ្យ Loop ម្ដងមួយៗ
+                    if (!empty($optionsToInsert)) {
+                        DB::table('question_options')->insert($optionsToInsert);
+                    }
+
+                    $importedQuizzes[] = $quiz
+                        ->load(['course', 'questions.options'])
+                        ->loadCount(['questions', 'attempts']);
                 }
             });
 
@@ -2202,8 +2234,8 @@ class TeacherController extends Controller
     public function updateQuiz(Request $request, $id)
     {
         try {
-            $courseIds = $this->teacherCourseQuery()->pluck('id');
-            $quiz = Quiz::whereIn('course_id', $courseIds)->findOrFail($id);
+            $quiz = Quiz::findOrFail($id);
+            $this->findAuthorizedCourse($quiz->course_id);
 
             $validated = $request->validate([
                 'course_id' => 'required|exists:courses,id',
@@ -2216,13 +2248,12 @@ class TeacherController extends Controller
 
             $this->findAuthorizedCourse($validated['course_id']);
 
-            // ✅ ដោះស្រាយបញ្ហា Timezone៖ រក្សាទុកម៉ោងពិតប្រាកដដែល Frontend ផ្ញើមក (មិនបំប្លែង)
             $startDate = $validated['start_date'];
             $endDate = $validated['end_date'];
 
             $quiz->update([
                 'course_id' => $validated['course_id'],
-                'title' => $validated['title'],
+                'title' => trim($validated['title']),
                 'duration' => $validated['duration'],
                 'total_mark' => $validated['total_mark'],
                 'start_date' => $startDate,
@@ -2290,7 +2321,7 @@ class TeacherController extends Controller
         }
     }
 
-    public function addQuestion(Request $request, $quizId)
+   public function addQuestion(Request $request, $quizId)
     {
         try {
             $validated = $request->validate([
@@ -2312,26 +2343,17 @@ class TeacherController extends Controller
                 }
             }
 
-            $courseIds = $this->teacherCourseQuery()->pluck('id');
-            Quiz::whereIn('course_id', $courseIds)->findOrFail($quizId);
+            $quiz = Quiz::findOrFail($quizId);
+            $this->findAuthorizedCourse($quiz->course_id);
+            $this->ensureQuestionTypeSupportsEssayOnce();
 
             $question = DB::transaction(function () use ($validated, $quizId) {
-                try {
-                    $q = Question::create([
-                        'quiz_id' => $quizId,
-                        'question_text' => trim($validated['question_text']),
-                        'question_type' => $validated['question_type'],
-                        'mark' => $validated['mark'],
-                    ]);
-                } catch (\Illuminate\Database\QueryException $qe) {
-                    DB::statement("ALTER TABLE questions MODIFY COLUMN question_type VARCHAR(50) NOT NULL DEFAULT 'MCQ'");
-                    $q = Question::create([
-                        'quiz_id' => $quizId,
-                        'question_text' => trim($validated['question_text']),
-                        'question_type' => $validated['question_type'],
-                        'mark' => $validated['mark'],
-                    ]);
-                }
+                $q = Question::create([
+                    'quiz_id' => $quizId,
+                    'question_text' => trim($validated['question_text']),
+                    'question_type' => $validated['question_type'],
+                    'mark' => $validated['mark'],
+                ]);
 
                 if (in_array($validated['question_type'], ['MCQ', 'TrueFalse']) && !empty($validated['options'])) {
                     foreach ($validated['options'] as $option) {
@@ -2419,13 +2441,12 @@ class TeacherController extends Controller
     public function getQuizResults(Request $request, $quizId)
     {
         try {
-            $courseIds = $this->teacherCourseQuery()->pluck('id');
             $quiz = Quiz::with([
                 'course:id,course_code,course_name,teacher_id',
                 'questions.options',
-            ])
-                ->whereIn('course_id', $courseIds)
-                ->findOrFail($quizId);
+            ])->findOrFail($quizId);
+
+            $this->findAuthorizedCourse($quiz->course_id);
 
             $quiz->questions->each(function ($q) {
                 $q->options->each(function ($opt) {
