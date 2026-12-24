@@ -46,6 +46,7 @@ const getEnrollmentsCacheKey = (uid) => `cached_student_dashboard_enrollments_v1
 const getQuizReviewsCacheKey = (uid) => `cached_student_quiz_reviews_v15_${uid}`;
 const getScoresCacheKey = (uid) => `cached_student_scores_list_v15_${uid}`;
 const getStatsCacheKey = (uid) => `cached_student_dashboard_stats_v15_${uid}`;
+const getQuizDraftKey = (uid, quizId) => `lms_student_quiz_draft_v1_${uid}_${quizId}`;
 
 const DEFAULT_META = {
   current_page: 1,
@@ -570,16 +571,38 @@ const StudentQuizzes = () => {
   const [quizResult, setQuizResult] = useState(null);
   const [isAttemptExpanded, setIsAttemptExpanded] = useState(false);
   const [isResultExpanded, setIsResultExpanded] = useState(false);
+  const [startQuizError, setStartQuizError] = useState('');
 
   useEffect(() => {
-    if (activeQuizAttempt || quizResult) {
-      const prevOverflow = document.body.style.overflow;
-      document.body.style.overflow = 'hidden';
-      return () => {
-        document.body.style.overflow = prevOverflow;
-      };
-    }
-  }, [activeQuizAttempt, quizResult]);
+    if (!activeQuizAttempt && !quizResult) return;
+    const prevOverflow = document.body.style.overflow;
+    document.body.style.overflow = 'hidden';
+
+    const handleKeyDown = (e) => {
+      if (e.key !== 'Escape') return;
+      if (quizResult) {
+        setQuizResult(null);
+        setIsResultExpanded(false);
+      } else if (activeQuizAttempt && !isSubmitting) {
+        setShowExitConfirmModal((prev) => !prev);
+      }
+    };
+
+    const handleBeforeUnload = (e) => {
+      if (activeQuizAttempt && !isSubmitting) {
+        e.preventDefault();
+        e.returnValue = '';
+      }
+    };
+
+    window.addEventListener('keydown', handleKeyDown);
+    window.addEventListener('beforeunload', handleBeforeUnload);
+    return () => {
+      document.body.style.overflow = prevOverflow;
+      window.removeEventListener('keydown', handleKeyDown);
+      window.removeEventListener('beforeunload', handleBeforeUnload);
+    };
+  }, [activeQuizAttempt, quizResult, isSubmitting]);
 
   useEffect(() => {
     const routeCid = searchParams.get('course_id') || location.state?.courseId;
@@ -630,10 +653,11 @@ const StudentQuizzes = () => {
   const fetchQuizzes = useCallback(
     async (forceRefresh = false) => {
       if (!forceRefresh && page === 1 && selectedCourse === 'all') {
-        const cachedQuz = readStorageJson(
-          getQuizzesCacheKey(currentStudentId),
-          null
-        );
+       const cachedQuz =
+      (Array.isArray(STUDENT_QUIZ_MEM_CACHE.quizzes) &&
+      STUDENT_QUIZ_MEM_CACHE.quizzes.length > 0
+        ? STUDENT_QUIZ_MEM_CACHE.quizzes
+        : null) || readStorageJson(getQuizzesCacheKey(currentStudentId), null);
         const cachedMeta = readStorageJson(
           getQuizzesMetaCacheKey(currentStudentId),
           null
@@ -656,7 +680,7 @@ const StudentQuizzes = () => {
         STUDENT_QUIZ_MEM_CACHE.uid === currentStudentId &&
         Array.isArray(STUDENT_QUIZ_MEM_CACHE.quizzes) &&
         STUDENT_QUIZ_MEM_CACHE.quizzes.length > 0 &&
-        now - STUDENT_QUIZ_MEM_CACHE.lastSyncedAt < 2000
+        now - STUDENT_QUIZ_MEM_CACHE.lastSyncedAt < 10000
       ) {
         return;
       }
@@ -708,11 +732,9 @@ const StudentQuizzes = () => {
           setMeta(metaData);
         }
 
-        if (page === 1 && selectedCourse === 'all') {
+       if (page === 1 && selectedCourse === 'all') {
           STUDENT_QUIZ_MEM_CACHE.uid = currentStudentId;
-          if (list.length > 0) {
-            STUDENT_QUIZ_MEM_CACHE.lastSyncedAt = Date.now();
-          }
+          STUDENT_QUIZ_MEM_CACHE.lastSyncedAt = Date.now();
           if (hasChanged) {
             STUDENT_QUIZ_MEM_CACHE.quizzes = list;
             STUDENT_QUIZ_MEM_CACHE.meta = metaData;
@@ -741,7 +763,7 @@ const StudentQuizzes = () => {
         document.visibilityState === 'visible' &&
         !activeQuizAttempt &&
         !quizResult &&
-        Date.now() - STUDENT_QUIZ_MEM_CACHE.lastSyncedAt > 2000
+        Date.now() - STUDENT_QUIZ_MEM_CACHE.lastSyncedAt > 5000
       ) {
         fetchQuizzes(true);
       }
@@ -755,7 +777,7 @@ const StudentQuizzes = () => {
       ) {
         fetchQuizzes(true);
       }
-    }, 10000);
+    }, 60000);
 
     window.addEventListener('focus', handleVisibilityOrFocus);
     document.addEventListener('visibilitychange', handleVisibilityOrFocus);
@@ -886,9 +908,9 @@ const StudentQuizzes = () => {
     return isWeekendShift ? 'Shift: Sat-Sun' : 'Shift: Mon-Fri';
   }, [isWeekendShift, language]);
 
-  const formatDateTime = useCallback(
-    (dateString, includeTime = false) => {
-      const parts = extractExactDateTimeParts(dateString);
+ const formatDateTime = useCallback(
+    (dateString, includeTime = false, isEndBoundary = false) => {
+      const parts = extractExactDateTimeParts(dateString, isEndBoundary);
       if (!parts) return '—';
 
       const khMonths = [
@@ -950,6 +972,7 @@ const StudentQuizzes = () => {
     setLoadingQuizId(quiz.id);
     setIsAttemptExpanded(false);
     setSubmitError('');
+    setStartQuizError('');
     setUnansweredCountPrompt(0);
     setShowExitConfirmModal(false);
     try {
@@ -984,9 +1007,16 @@ const StudentQuizzes = () => {
         return;
       }
 
-      setActiveQuizAttempt(loadedQuiz);
-      setAttemptAnswers({});
-
+     const savedDraft = readStorageJson(
+    getQuizDraftKey(currentStudentId, loadedQuiz.id || quiz.id),
+    {}
+  );
+  setActiveQuizAttempt(loadedQuiz);
+  setAttemptAnswers(
+    savedDraft && typeof savedDraft === 'object' && !Array.isArray(savedDraft)
+      ? savedDraft
+      : {}
+  );
       const rawTimeLeft = response.data?.time_left;
       const duration = loadedQuiz?.duration ?? quiz.duration;
       let secondsLeft = 30 * 60;
@@ -1006,6 +1036,13 @@ const StudentQuizzes = () => {
     } catch (error) {
       console.error('Cannot start quiz:', error);
       const serverMsg = error.response?.data?.message;
+      const displayErr = serverMsg
+    ? String(serverMsg)
+    : t(
+        'មិនអាចបើកកម្រងសំណួរបានទេ សូមសាកល្បងម្ដងទៀត!',
+        'Cannot start quiz. Please try again!'
+      );
+      setStartQuizError(displayErr);
       pushLocalNotification({
         titleKm: `មិនអាចចាប់ផ្ដើមតេស្ត «${quiz.title}»`,
         titleEn: `Cannot Start Quiz "${quiz.title}"`,
@@ -1024,13 +1061,24 @@ const StudentQuizzes = () => {
     }
   };
 
-  const handleSelectOption = (questionId, value) => {
+ const handleSelectOption = (questionId, value) => {
     if (unansweredCountPrompt > 0) setUnansweredCountPrompt(0);
     if (submitError) setSubmitError('');
-    setAttemptAnswers((prev) => ({
-      ...prev,
-      [questionId]: value,
-    }));
+    setAttemptAnswers((prev) => {
+      const next = {
+        ...prev,
+        [questionId]: value,
+      };
+      if (activeQuizAttempt?.id) {
+        try {
+          localStorage.setItem(
+            getQuizDraftKey(currentStudentId, activeQuizAttempt.id),
+            JSON.stringify(next)
+          );
+        } catch {}
+      }
+      return next;
+    });
   };
 
   const isQuestionAnswered = useCallback(
@@ -1074,6 +1122,7 @@ const StudentQuizzes = () => {
     const formattedAnswers = Object.entries(attemptAnswers)
       .map(([qId, val]) => {
         const qObj = questionsById.get(String(qId));
+        if (!qObj) return null;
         if (isEssayQuestion(qObj)) {
           const textVal = String(val ?? '').trim();
           if (!textVal) return null;
@@ -1176,6 +1225,12 @@ const StudentQuizzes = () => {
         category: 'quiz',
         link: '/quizzes',
       });
+
+      try {
+    localStorage.removeItem(
+      getQuizDraftKey(currentStudentId, activeQuizAttempt.id)
+    );
+  } catch {}
 
       setActiveQuizAttempt(null);
       fetchQuizzes(true);
@@ -1710,6 +1765,24 @@ const StudentQuizzes = () => {
         </div>
       </div>
 
+      {startQuizError && (
+        <div className="std-qz-badge-rose p-4 bg-rose-50 border border-rose-200 rounded-2xl flex items-center justify-between gap-3 text-rose-700 animate-fadeIn">
+          <div className="flex items-center gap-2.5 min-w-0">
+            <ExclamationCircleIcon className="h-5 w-5 shrink-0" />
+            <p className="text-xs sm:text-sm font-extrabold leading-relaxed">
+              {startQuizError}
+            </p>
+          </div>
+          <button
+            type="button"
+            onClick={() => setStartQuizError('')}
+            className="p-1.5 rounded-lg hover:bg-rose-100 dark:hover:bg-rose-500/20 transition-colors cursor-pointer shrink-0"
+          >
+            <XMarkIcon className="h-4 w-4" />
+          </button>
+        </div>
+      )}
+
       {/* ================================================================== */}
       {/* 📌 3. QUIZ CARDS GRID                                              */}
       {/* ================================================================== */}
@@ -1841,7 +1914,7 @@ const StudentQuizzes = () => {
                         <span>{t('ផុតកំណត់៖', 'Ends:')}</span>
                       </span>
                       <span className="std-qz-text-primary font-bold text-gray-700">
-                        {formatDateTime(quiz.end_date, true)}
+                       {formatDateTime(quiz.end_date, true, true)}
                       </span>
                     </div>
                   </div>
@@ -2084,81 +2157,6 @@ const StudentQuizzes = () => {
               </div>
 
               <div className="flex-1 overflow-y-auto p-3.5 sm:p-6 space-y-3.5 sm:space-y-4">
-                {submitError && (
-                  <div className="std-qz-badge-rose p-3.5 bg-rose-50 border border-rose-200 rounded-xl flex items-start gap-2.5 text-rose-600">
-                    <ExclamationCircleIcon className="h-5 w-5 shrink-0 mt-0.5" />
-                    <p className="text-xs font-bold leading-relaxed">
-                      {submitError}
-                    </p>
-                  </div>
-                )}
-
-                {unansweredCountPrompt > 0 && (
-                  <div className="std-qz-badge-amber p-4 bg-amber-50 border border-amber-300 rounded-2xl flex flex-col sm:flex-row sm:items-center justify-between gap-3 text-amber-800 animate-fadeIn">
-                    <div className="flex items-start gap-2.5">
-                      <ExclamationTriangleIcon className="h-5 w-5 text-amber-600 shrink-0 mt-0.5" />
-                      <p className="text-xs sm:text-sm font-extrabold leading-relaxed">
-                        {t(
-                          `អ្នកនៅសល់សំណួរចំនួន ${unansweredCountPrompt} ទៀតមិនទាន់ឆ្លើយ។ តើអ្នកពិតជាចង់បញ្ជូនចម្លើយឥឡូវនេះមែនទេ?`,
-                          `You have ${unansweredCountPrompt} unanswered questions. Submit anyway?`
-                        )}
-                      </p>
-                    </div>
-                    <div className="flex items-center gap-2 shrink-0 self-end sm:self-center">
-                      <button
-                        type="button"
-                        onClick={() => setUnansweredCountPrompt(0)}
-                        className="px-3.5 py-1.5 rounded-xl bg-white text-gray-700 border border-gray-200 text-xs font-bold hover:bg-gray-50 cursor-pointer"
-                      >
-                        {t('ត្រឡប់ទៅឆ្លើយបន្ត', 'Keep Answering')}
-                      </button>
-                      <button
-                        type="button"
-                        onClick={(e) => handleQuizSubmit(e, false, true)}
-                        className="px-4 py-1.5 rounded-xl bg-amber-600 hover:bg-amber-700 text-white text-xs font-extrabold shadow-xs cursor-pointer"
-                      >
-                        {t('បញ្ជូនឥឡូវនេះ', 'Submit Anyway')}
-                      </button>
-                    </div>
-                  </div>
-                )}
-
-                {showExitConfirmModal && (
-                  <div className="std-qz-badge-rose p-4 bg-rose-50 border border-rose-200 rounded-2xl flex flex-col sm:flex-row sm:items-center justify-between gap-3 text-rose-800 animate-fadeIn">
-                    <div className="flex items-start gap-2.5">
-                      <ExclamationTriangleIcon className="h-5 w-5 text-rose-600 shrink-0 mt-0.5" />
-                      <p className="text-xs sm:text-sm font-extrabold leading-relaxed">
-                        {t(
-                          'តើអ្នកចង់ចាកចេញពីផ្ទាំងប្រឡងសិនមែនទេ? (ម៉ោងប្រឡងនឹងនៅតែបន្តរាប់)',
-                          'Do you want to close the quiz window? (The timer will continue running)'
-                        )}
-                      </p>
-                    </div>
-                    <div className="flex items-center gap-2 shrink-0 self-end sm:self-center">
-                      <button
-                        type="button"
-                        onClick={() => setShowExitConfirmModal(false)}
-                        className="px-3.5 py-1.5 rounded-xl bg-white text-gray-700 border border-gray-200 text-xs font-bold hover:bg-gray-50 cursor-pointer"
-                      >
-                        {t('បន្តប្រឡង', 'Stay')}
-                      </button>
-                      <button
-                        type="button"
-                        onClick={() => {
-                          setActiveQuizAttempt(null);
-                          setAttemptAnswers({});
-                          endTimeRef.current = null;
-                          setIsAttemptExpanded(false);
-                          setShowExitConfirmModal(false);
-                        }}
-                        className="px-4 py-1.5 rounded-xl bg-rose-600 hover:bg-rose-700 text-white text-xs font-extrabold shadow-xs cursor-pointer"
-                      >
-                        {t('ចាកចេញ', 'Leave Quiz')}
-                      </button>
-                    </div>
-                  </div>
-                )}
-
                 {Array.isArray(activeQuizAttempt.questions) &&
                 activeQuizAttempt.questions.length > 0 ? (
                   <div
@@ -2278,6 +2276,85 @@ const StudentQuizzes = () => {
                   </div>
                 )}
               </div>
+
+              {(submitError || unansweredCountPrompt > 0 || showExitConfirmModal) && (
+                <div className="px-4 sm:px-7 py-3 border-t border-gray-100 std-qz-divider space-y-2.5 shrink-0">
+                  {submitError && (
+                    <div className="std-qz-badge-rose p-3.5 bg-rose-50 border border-rose-200 rounded-xl flex items-start gap-2.5 text-rose-600">
+                      <ExclamationCircleIcon className="h-5 w-5 shrink-0 mt-0.5" />
+                      <p className="text-xs font-bold leading-relaxed">
+                        {submitError}
+                      </p>
+                    </div>
+                  )}
+
+                  {unansweredCountPrompt > 0 && (
+                    <div className="std-qz-badge-amber p-3.5 bg-amber-50 border border-amber-300 rounded-2xl flex flex-col sm:flex-row sm:items-center justify-between gap-3 text-amber-800 animate-fadeIn">
+                      <div className="flex items-start gap-2.5">
+                        <ExclamationTriangleIcon className="h-5 w-5 text-amber-600 shrink-0 mt-0.5" />
+                        <p className="text-xs sm:text-sm font-extrabold leading-relaxed">
+                          {t(
+                            `អ្នកនៅសល់សំណួរចំនួន ${unansweredCountPrompt} ទៀតមិនទាន់ឆ្លើយ។ តើអ្នកពិតជាចង់បញ្ជូនចម្លើយឥឡូវនេះមែនទេ?`,
+                            `You have ${unansweredCountPrompt} unanswered questions. Submit anyway?`
+                          )}
+                        </p>
+                      </div>
+                      <div className="flex items-center gap-2 shrink-0 self-end sm:self-center">
+                        <button
+                          type="button"
+                          onClick={() => setUnansweredCountPrompt(0)}
+                          className="px-3.5 py-1.5 rounded-xl bg-white text-gray-700 border border-gray-200 text-xs font-bold hover:bg-gray-50 cursor-pointer"
+                        >
+                          {t('ត្រឡប់ទៅឆ្លើយបន្ត', 'Keep Answering')}
+                        </button>
+                        <button
+                          type="button"
+                          onClick={(e) => handleQuizSubmit(e, false, true)}
+                          className="px-4 py-1.5 rounded-xl bg-amber-600 hover:bg-amber-700 text-white text-xs font-extrabold shadow-xs cursor-pointer"
+                        >
+                          {t('បញ្ជូនឥឡូវនេះ', 'Submit Anyway')}
+                        </button>
+                      </div>
+                    </div>
+                  )}
+
+                  {showExitConfirmModal && (
+                    <div className="std-qz-badge-rose p-3.5 bg-rose-50 border border-rose-200 rounded-2xl flex flex-col sm:flex-row sm:items-center justify-between gap-3 text-rose-800 animate-fadeIn">
+                      <div className="flex items-start gap-2.5">
+                        <ExclamationTriangleIcon className="h-5 w-5 text-rose-600 shrink-0 mt-0.5" />
+                        <p className="text-xs sm:text-sm font-extrabold leading-relaxed">
+                          {t(
+                            'តើអ្នកចង់ចាកចេញពីផ្ទាំងប្រឡងសិនមែនទេ? (ម៉ោងប្រឡងនឹងនៅតែបន្តរាប់)',
+                            'Do you want to close the quiz window? (The timer will continue running)'
+                          )}
+                        </p>
+                      </div>
+                      <div className="flex items-center gap-2 shrink-0 self-end sm:self-center">
+                        <button
+                          type="button"
+                          onClick={() => setShowExitConfirmModal(false)}
+                          className="px-3.5 py-1.5 rounded-xl bg-white text-gray-700 border border-gray-200 text-xs font-bold hover:bg-gray-50 cursor-pointer"
+                        >
+                          {t('បន្តប្រឡង', 'Stay')}
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setActiveQuizAttempt(null);
+                            setAttemptAnswers({});
+                            endTimeRef.current = null;
+                            setIsAttemptExpanded(false);
+                            setShowExitConfirmModal(false);
+                          }}
+                          className="px-4 py-1.5 rounded-xl bg-rose-600 hover:bg-rose-700 text-white text-xs font-extrabold shadow-xs cursor-pointer"
+                        >
+                          {t('ចាកចេញ', 'Leave Quiz')}
+                        </button>
+                      </div>
+                    </div>
+                  )}
+                </div>
+              )}
 
               <div className="std-qz-modal-bar px-4 sm:px-7 py-4 border-t border-gray-100 flex items-center justify-between gap-3 shrink-0 bg-gray-50">
                 <button

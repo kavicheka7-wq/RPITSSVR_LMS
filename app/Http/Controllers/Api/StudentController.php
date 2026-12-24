@@ -1768,10 +1768,17 @@ private function ensureQuizAnswersSchemaOnce(): void
         $student = auth()->user();
         $studentIds = $this->getStudentAllIds($student);
 
-        $quiz = Quiz::with(['course', 'questions.options'])->findOrFail($quizId);
+       $quiz = Quiz::with(['course', 'questions.options'])->findOrFail($quizId);
+
+        if (empty($quiz->total_mark) || (float) $quiz->total_mark <= 0) {
+            $sumMarks = (float) $quiz->questions->sum(fn ($q) => (float) ($q->mark ?? 1));
+            $quiz->total_mark = $sumMarks > 0 ? $sumMarks : 20;
+        }
 
         $attempt = QuizAttempt::where('quiz_id', $quizId)
             ->whereIn('student_id', $studentIds)
+            ->orderByDesc('submitted_at')
+            ->orderByDesc('id')
             ->first();
 
         if ($attempt && $attempt->submitted_at) {
@@ -1793,7 +1800,7 @@ private function ensureQuizAnswersSchemaOnce(): void
 
             $reviewItems = $quiz->questions->values()->map(function ($q, $idx) use ($savedAnswers) {
                 $qType = strtolower(trim((string) ($q->question_type ?? 'MCQ')));
-                $isEssay = ($qType === 'essay' || $q->options->count() <= 1);
+                $isEssay = (in_array($qType, ['essay', 'text', 'written', 'short_answer'], true) || $q->options->count() <= 1);
                 $ansRow = $savedAnswers[$q->id] ?? null;
                 $qMark = (float) ($q->mark ?? 1);
 
@@ -1866,6 +1873,7 @@ private function ensureQuizAnswersSchemaOnce(): void
                     'score' => $attempt->score ?? 0,
                     'submitted_at' => now(),
                 ]);
+                $this->clearStudentDashboardCache();
                 return response()->json(['message' => 'អស់ម៉ោងប្រឡងហើយ! ប្រព័ន្ធបានបញ្ជូនចម្លើយដោយស្វ័យប្រវត្តិ។'], 400);
             }
         } else {
@@ -1896,11 +1904,17 @@ private function ensureQuizAnswersSchemaOnce(): void
             $timeLeft = $durationInSeconds;
         }
 
-        return response()->json([
-            'quiz' => $quiz,
-            'attempt' => $attempt,
-            'time_left' => (int) $timeLeft,
-        ]);
+       $quiz->questions->each(function ($q) {
+        $q->options->each(function ($opt) {
+            $opt->makeHidden(['is_correct']);
+        });
+    });
+
+    return response()->json([
+        'quiz' => $quiz,
+        'attempt' => $attempt,
+        'time_left' => (int) $timeLeft,
+    ]);
     }
 
     // ✅ បញ្ជូនចម្លើយប្រឡង (MCQ/TrueFalse គិតពិន្ទុស្វ័យប្រវត្តិ ចំណែក Essay ទុកឱ្យគ្រូពិនិត្យដាក់ពិន្ទុផ្ទាល់)
@@ -1940,7 +1954,7 @@ private function ensureQuizAnswersSchemaOnce(): void
             $calculatedTotalMarks += $qMark;
 
             $qType = strtolower(trim((string) ($question->question_type ?? 'MCQ')));
-            $isEssay = ($qType === 'essay' || $question->options->count() <= 1);
+           $isEssay = (in_array($qType, ['essay', 'text', 'written', 'short_answer'], true) || $question->options->count() <= 1);
 
             $studentAnswer = $answersByQuestionId->get($question->id);
             $correctOption = $question->options->first(function ($opt) {
@@ -2222,14 +2236,18 @@ $subCols = [
                     'id', 'quiz_id', 'student_id', 'score', 'started_at', 'submitted_at', 'created_at', 'updated_at',
                 ])
                     ->whereIn('student_id', $studentIds)
-                    ->whereIn('quiz_id', $quizIds)
-                    ->get()
-                    ->keyBy('quiz_id')
+                ->whereIn('quiz_id', $quizIds)
+                ->orderByRaw('submitted_at IS NOT NULL ASC')
+                ->orderBy('id', 'asc')
+                ->get()
+                ->keyBy('quiz_id')
                 : collect();
 
             $items = $rawItems->map(function ($quiz) use ($attempts) {
                 $attempt = $attempts->get($quiz->id);
-                $resolvedTotalMark = $quiz->total_mark ?? $quiz->questions_total_mark ?? 20;
+              $resolvedTotalMark = ((float) ($quiz->total_mark ?? 0) > 0)
+                ? (float) $quiz->total_mark
+                : (((float) ($quiz->questions_total_mark ?? 0) > 0) ? (float) $quiz->questions_total_mark : 20);
 
                 $courseData = $quiz->course ? clone $quiz->course : null;
                 if ($courseData) {
