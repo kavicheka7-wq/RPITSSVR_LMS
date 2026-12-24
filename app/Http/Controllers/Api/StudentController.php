@@ -35,6 +35,8 @@ class StudentController extends Controller
     private array $preloadedUsersById = [];
     private array $optimizedAvatarMemo = [];
     private static array $columnCache = [];
+    private static bool $submissionSchemaChecked = false;
+    private static bool $quizAnswersSchemaChecked = false;
 
 
     /**
@@ -56,6 +58,61 @@ private function hasColumnCached(string $table, string $column): bool
     });
 
     return self::$columnCache[$key];
+}
+
+/**
+ * ✅ ពិនិត្យ និងបង្កើតជួរឈរឯកសារប្រគល់កិច្ចការសិស្សតែ ១ ដងគត់
+ */
+private function ensureSubmissionFileSchemaOnce(): void
+{
+    if (self::$submissionSchemaChecked) {
+        return;
+    }
+
+    Cache::rememberForever('lms_std_submissions_file_schema_ready_v1', function () {
+        try {
+            if (Schema::hasTable('assignment_submissions')) {
+                if (!Schema::hasColumn('assignment_submissions', 'file_data')) {
+                    DB::statement('ALTER TABLE assignment_submissions ADD COLUMN file_data LONGTEXT NULL');
+                    Cache::forget('lms_std_col_exists_v1_assignment_submissions_file_data');
+                    unset(self::$columnCache['assignment_submissions.file_data']);
+                }
+                if (!Schema::hasColumn('assignment_submissions', 'original_filename')) {
+                    DB::statement('ALTER TABLE assignment_submissions ADD COLUMN original_filename VARCHAR(255) NULL');
+                    Cache::forget('lms_std_col_exists_v1_assignment_submissions_original_filename');
+                    unset(self::$columnCache['assignment_submissions.original_filename']);
+                }
+            }
+        } catch (\Throwable $e) {
+        }
+        return true;
+    });
+
+    self::$submissionSchemaChecked = true;
+}
+
+/**
+ * ✅ ពិនិត្យ និងបង្កើតជួរឈរ answers ក្នុង quiz_attempts តែ ១ ដងគត់
+ */
+private function ensureQuizAnswersSchemaOnce(): void
+{
+    if (self::$quizAnswersSchemaChecked) {
+        return;
+    }
+
+    Cache::rememberForever('lms_std_quiz_attempts_answers_schema_ready_v1', function () {
+        try {
+            if (Schema::hasTable('quiz_attempts') && !Schema::hasColumn('quiz_attempts', 'answers')) {
+                DB::statement('ALTER TABLE quiz_attempts ADD COLUMN answers LONGTEXT NULL');
+                Cache::forget('lms_std_col_exists_v1_quiz_attempts_answers');
+                unset(self::$columnCache['quiz_attempts.answers']);
+            }
+        } catch (\Throwable $e) {
+        }
+        return true;
+    });
+
+    self::$quizAnswersSchemaChecked = true;
 }
 
     /**
@@ -1604,6 +1661,7 @@ private function hasColumnCached(string $table, string $column): bool
         $originalName = $file->getClientOriginalName();
         $filePath = $file->store('assignment_submissions', 'public');
 
+        $this->ensureSubmissionFileSchemaOnce();
         $hasOrigNameCol = $this->hasColumnCached('assignment_submissions', 'original_filename');
         $hasFileDataCol = $this->hasColumnCached('assignment_submissions', 'file_data');
 
@@ -1938,12 +1996,7 @@ private function hasColumnCached(string $table, string $column): bool
             ? $calculatedTotalMarks
             : (float) ($quiz->total_mark ?? 20);
 
-        try {
-            if (!Schema::hasColumn('quiz_attempts', 'answers')) {
-                DB::statement('ALTER TABLE quiz_attempts ADD COLUMN answers LONGTEXT NULL');
-            }
-        } catch (\Throwable $e) {
-        }
+        $this->ensureQuizAnswersSchemaOnce();
 
         $attempt->update([
             'score' => $score,
