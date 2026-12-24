@@ -99,9 +99,10 @@ const cacheStudentAvatarsInBackground = (studentsList, onAvatarsUpdated) => {
       // ✅ បើជា URL ថ្មី (Cloudflare R2) ឬរូបស្រាលស្រាប់ (< 25KB) ឱ្យរក្សាទុកផ្ទាល់ភ្លាមៗ
       if (!rawImg.startsWith('data:image') || rawImg.length < 25000) {
         if (existing !== rawImg) {
-          avatarMap[stu.id] = rawImg;
-          hasChanges = true;
-        }
+      avatarMap[stu.id] = rawImg;
+      if (stu.user_id) avatarMap[stu.user_id] = rawImg;
+      hasChanges = true;
+    }
         return;
       }
 
@@ -138,6 +139,7 @@ const cacheStudentAvatarsInBackground = (studentsList, onAvatarsUpdated) => {
             const crispWebp = canvas.toDataURL('image/webp', 0.88);
             avatarMap[stu.id] =
               crispWebp.length < rawImg.length ? crispWebp : rawImg;
+              if (stu.user_id) avatarMap[stu.user_id] = avatarMap[stu.id];
             hasChanges = true;
           } catch {}
           pendingCount--;
@@ -302,6 +304,7 @@ const prefetchAllTeacherPagesData = (
         api
           .get('/teacher/courses')
           .then((res) => {
+            if (res.data?.error_debug) return;
             const raw = res.data?.data ?? res.data ?? [];
             const data = Array.isArray(raw)
               ? raw
@@ -321,6 +324,7 @@ const prefetchAllTeacherPagesData = (
         api
           .get('/teacher/students')
           .then((res) => {
+            if (res.data?.error_debug) return;
             const raw = res.data?.data ?? res.data ?? [];
             const data = Array.isArray(raw)
               ? raw
@@ -352,6 +356,7 @@ const prefetchAllTeacherPagesData = (
         api
           .get('/teacher/assignments')
           .then((res) => {
+            if (res.data?.error_debug) return;
             const raw = res.data?.data ?? res.data ?? [];
             const data = Array.isArray(raw)
               ? raw
@@ -379,6 +384,7 @@ const prefetchAllTeacherPagesData = (
         api
           .get('/teacher/lessons')
           .then((res) => {
+            if (res.data?.error_debug) return;
             const raw = res.data?.data ?? res.data ?? [];
             const data = Array.isArray(raw)
               ? raw
@@ -398,6 +404,7 @@ const prefetchAllTeacherPagesData = (
         api
           .get('/teacher/quizzes')
           .then((res) => {
+            if (res.data?.error_debug) return;
             const raw = res.data?.data ?? res.data ?? [];
             const data = Array.isArray(raw)
               ? raw
@@ -572,7 +579,7 @@ export default function TeacherDashboard() {
         setStats(cachedStatsForUser);
         setRecentActivities(cachedActsForUser);
 
-        if (now - TEACHER_DASH_MEM_CACHE.lastSyncedAt < 2000) {
+        if (now - TEACHER_DASH_MEM_CACHE.lastSyncedAt < 10000) {
           prefetchAllTeacherPagesData(
             currentTeacherId,
             (count) => setDeptStudentCount(count),
@@ -596,7 +603,7 @@ export default function TeacherDashboard() {
         ]);
 
         // ១. Update ទិន្នន័យ Dashboard តែនៅពេលមានការផ្លាស់ប្ដូរ (ការពារក្រាហ្វញាក់/ទាក់អេក្រង់)
-        if (dashRes.status === 'fulfilled') {
+        if (dashRes.status === 'fulfilled' && !controller.signal.aborted && !dashRes.value.data?.error_debug) {
           const resData = dashRes.value.data?.data || dashRes.value.data || {};
           const newStats = resData?.stats || {};
           const newActivities = Array.isArray(resData?.recent_activities)
@@ -641,7 +648,7 @@ export default function TeacherDashboard() {
         }
 
         // ២. Update ចំនួនសិស្សសរុប (deptStudentCount) ពេល Admin បន្ថែម ឬលុបសិស្ស
-        if (stdRes.status === 'fulfilled') {
+        if (stdRes.status === 'fulfilled' && !controller.signal.aborted && !stdRes.value.data?.error_debug) {
           const rawStd = stdRes.value.data?.data ?? stdRes.value.data ?? [];
           const latestStudents = Array.isArray(rawStd)
             ? rawStd
@@ -691,7 +698,7 @@ export default function TeacherDashboard() {
     const handleVisibilityOrFocus = () => {
       if (
         document.visibilityState === 'visible' &&
-        Date.now() - TEACHER_DASH_MEM_CACHE.lastSyncedAt > 2000
+        Date.now() - TEACHER_DASH_MEM_CACHE.lastSyncedAt > 5000
       ) {
         fetchDashboardData(true);
       }
@@ -701,7 +708,7 @@ export default function TeacherDashboard() {
       if (document.visibilityState === 'visible') {
         fetchDashboardData(true);
       }
-    }, 10000);
+    }, 60000);
 
     window.addEventListener('focus', handleVisibilityOrFocus);
     document.addEventListener('visibilitychange', handleVisibilityOrFocus);
@@ -1273,7 +1280,7 @@ export default function TeacherDashboard() {
           <table className="min-w-full text-left border-collapse h-full">
             <thead>
               <tr className="tch-table-head bg-gray-50/70 border-b border-gray-100 text-[11px] text-gray-500 font-black uppercase tracking-wider">
-                <th className="px-6 py-4 whitespace-nowrap sticky left-0 bg-inherit z-10">
+                <th className="px-6 py-4 whitespace-nowrap tch-sticky-cell sticky left-0 bg-gray-50 z-20">
                   {t('សិស្ស', 'Student')}
                 </th>
                 <th className="px-6 py-4 whitespace-nowrap">
@@ -1315,7 +1322,7 @@ export default function TeacherDashboard() {
                       key={`desk-${act.id || index}`}
                       className="tch-table-row hover:bg-blue-50/30 transition-colors"
                     >
-                      <td className="px-6 py-4 whitespace-nowrap sticky left-0 bg-inherit z-10">
+                      <td className="px-6 py-4 whitespace-nowrap tch-sticky-cell sticky left-0 bg-white z-10">
                         <div className="flex items-center gap-3.5">
                           <div className="tch-avatar w-10 h-10 rounded-full bg-gradient-to-br from-indigo-500 to-blue-600 text-white flex items-center justify-center font-black text-xs shrink-0 overflow-hidden shadow-xs">
                             {hasAvatar ? (
@@ -1552,6 +1559,12 @@ export default function TeacherDashboard() {
         html.dark .tch-table-row:hover {
           background-color: rgba(59, 130, 246, 0.08) !important;
         }
+          html.dark .tch-sticky-cell {
+      background-color: #1e293b !important;
+    }
+    html.dark .tch-table-head .tch-sticky-cell {
+      background-color: #0f172a !important;
+    }
         html.dark .tch-date-pill {
           background-color: #0f172a !important;
           border-color: #334155 !important;

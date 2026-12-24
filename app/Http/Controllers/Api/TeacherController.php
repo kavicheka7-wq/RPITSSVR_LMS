@@ -274,7 +274,7 @@ class TeacherController extends Controller
                 $q->whereIn('course_id', $courseIds);
             })->whereNull('score')->count();
 
-            $todayStr = now()->toDateString();
+            $todayStr = now('Asia/Phnom_Penh')->toDateString();
 
             $attendanceStats = Attendance::whereIn('course_id', $courseIds)
                 ->selectRaw("
