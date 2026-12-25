@@ -78,14 +78,17 @@ class TeacherController extends Controller
                 if (!Schema::hasColumn('assignments', 'file_path')) {
                     DB::statement('ALTER TABLE assignments ADD COLUMN file_path VARCHAR(500) NULL');
                     Cache::forget('lms_col_exists_v1_assignments_file_path');
+                    unset(self::$columnCache['assignments.file_path']);
                 }
                 if (!Schema::hasColumn('assignments', 'original_filename')) {
                     DB::statement('ALTER TABLE assignments ADD COLUMN original_filename VARCHAR(255) NULL');
                     Cache::forget('lms_col_exists_v1_assignments_original_filename');
+                    unset(self::$columnCache['assignments.original_filename']);
                 }
                 if (!Schema::hasColumn('assignments', 'file_data')) {
                     DB::statement('ALTER TABLE assignments ADD COLUMN file_data LONGTEXT NULL');
                     Cache::forget('lms_col_exists_v1_assignments_file_data');
+                    unset(self::$columnCache['assignments.file_data']);
                 }
             } catch (\Throwable $e) {
             }
@@ -2081,7 +2084,7 @@ class TeacherController extends Controller
                 ], 403);
             }
 
-            $maxScore = $assignment->total_score ?? $assignment->marks ?? 20;
+            $maxScore = ((float) ($assignment->total_score ?? 0) > 0) ? (float) $assignment->total_score : 20;
             $validated = $request->validate([
                 'score' => "nullable|numeric|min:0|max:{$maxScore}",
                 'feedback' => 'nullable|string',
@@ -2112,7 +2115,7 @@ class TeacherController extends Controller
                 foreach ($courseAssignments as $ca) {
                     $subsForAssign = $studentSubs->get($ca->id, collect());
                     if ($subsForAssign->isNotEmpty()) {
-                        $maxS = (float) ($ca->total_score ?? 20);
+                       $maxS = ((float) ($ca->total_score ?? 0) > 0) ? (float) $ca->total_score : 20;
                         if ($maxS > 0) {
                             $totalEarned += (float) $subsForAssign->max('score');
                             $totalMax += $maxS;
