@@ -388,19 +388,19 @@ const extractStudentCourseIds = (student) => {
 };
 
 // ✅ helper ស្រង់ ID សិស្សដែលអាចផ្គូផ្គងជាមួយ courseMap បានទាំងអស់
-const getStudentCandidateIds = (student) =>
-  [
-    student?.id,
-    student?.user_id,
-    student?.student_id,
-    student?.student?.id,
-    student?.student?.user_id,
-    student?.student_profile?.id,
-    student?.student_profile?.user_id,
-    student?.user?.id,
-  ]
-    .filter((v) => v !== undefined && v !== null && v !== '')
-    .map((v) => String(v));
+const getStudentCandidateIds = (student) => {
+  const primaryId =
+    student?.user_id ??
+    student?.student?.user_id ??
+    student?.student_profile?.user_id ??
+    student?.user?.id ??
+    student?.student_id ??
+    student?.id;
+
+  return primaryId !== undefined && primaryId !== null && primaryId !== ''
+    ? [String(primaryId)]
+    : [];
+};
 
 // ✅ អនុគមន៍ត្រួតពិនិត្យថាតើសិស្សម្នាក់បានចុះឈ្មោះក្នុងមុខវិជ្ជា (courseId) មែនឬអត់
 const isStudentEnrolledInCourse = (student, courseId, courseMap) => {
@@ -876,6 +876,12 @@ const TeacherManageStudents = () => {
         }
       });
 
+      const backendPrimaryYear =
+        course.primary_year != null &&
+        ['1', '2', '3', '4'].includes(String(course.primary_year))
+          ? String(course.primary_year)
+          : null;
+
       const backendYears = Array.isArray(course.enrolled_years)
         ? course.enrolled_years
             .map((y) => String(y))
@@ -883,26 +889,19 @@ const TeacherManageStudents = () => {
         : [];
 
       let sortedYears =
-        Object.keys(yearFreq).length > 0
-          ? Object.keys(yearFreq).sort()
-          : Array.from(new Set(backendYears)).sort();
+        backendYears.length > 0
+          ? Array.from(new Set(backendYears)).sort()
+          : Object.keys(yearFreq).sort();
 
-      // ✅ ទី១៖ ដាក់អាទិភាពលើឆ្នាំសិស្សដែលចុះឈ្មោះពិតប្រាកដមុនគេ
-      let primaryYear = null;
-      if (Object.keys(yearFreq).length > 0) {
-        primaryYear = sortedYears.reduce((a, b) =>
+      // ✅ ទី១៖ ផ្ដល់អាទិភាពលើ primary_year ពិតពី Backend (ឆែក Foreign Key ត្រឹមត្រូវ)
+      let primaryYear = backendPrimaryYear;
+      if (!primaryYear && Object.keys(yearFreq).length > 0) {
+        primaryYear = Object.keys(yearFreq).reduce((a, b) =>
           (yearFreq[a] || 0) >= (yearFreq[b] || 0) ? a : b
         );
-      } else if (
-        course.primary_year &&
-        ['1', '2', '3', '4'].includes(String(course.primary_year))
-      ) {
-        primaryYear = String(course.primary_year);
-      } else if (sortedYears.length > 0) {
-        primaryYear = sortedYears[0];
       }
 
-      // ✅ ទី២៖ បើមិនទាន់មានសិស្សចុះឈ្មោះទេ ទើបឆែកលេខឆ្នាំពីឈ្មោះ ឬកូដមុខវិជ្ជា (មិនឆែក description)
+      // ✅ ទី២៖ បើមិនទាន់មានសិស្សចុះឈ្មោះទេ ទើបឆែកលេខឆ្នាំពីឈ្មោះ ឬកូដមុខវិជ្ជា
       if (!primaryYear) {
         const fromCourseText = detectStudentYearNum({
           batch_year: `${course.year || ''} ${course.course_code || ''} ${course.course_name || ''}`,
@@ -923,24 +922,14 @@ const TeacherManageStudents = () => {
     });
   }, [courses, students, courseMap]);
 
-  const visibleCoursesForSelectedYear = useMemo(() => {
+ const visibleCoursesForSelectedYear = useMemo(() => {
     if (selectedYear === 'all' || !selectedYear) return [];
     const targetYear = String(selectedYear);
 
-    const studentsInThisYear = (students || []).filter(
-      (s) => detectStudentYearNum(s) === targetYear
-    );
-
-    // ✅ បង្ហាញតែមុខវិជ្ជាដែលត្រូវនឹងឆ្នាំនេះពិតប្រាកដ (ឈប់ទាញមុខវិជ្ជាឆ្នាំផ្សេងមកលាយឡំ)
     return enrichedCourses.filter(
-      (course) =>
-        studentsInThisYear.some((s) =>
-          isStudentEnrolledInCourse(s, course.id, courseMap)
-        ) ||
-        (Array.isArray(course.yearsInCourse) &&
-          course.yearsInCourse.includes(targetYear))
+      (course) => course.primaryYear === targetYear
     );
-  }, [enrichedCourses, students, courseMap, selectedYear]);
+  }, [enrichedCourses, selectedYear]);
 
   const handleSelectYearCard = (yearKey) => {
     setSelectedYear(yearKey);
