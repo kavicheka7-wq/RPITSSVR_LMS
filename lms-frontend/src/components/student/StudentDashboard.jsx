@@ -342,6 +342,17 @@ const COURSE_COVER_THEMES = [
   { iconGradient: 'from-sky-400 to-blue-500 text-white' },
 ];
 
+const isPastEndBoundary = (dateVal) => {
+  if (!dateVal) return false;
+  const str = String(dateVal).trim();
+  if (/^\d{4}-\d{2}-\d{2}$/.test(str)) {
+    const [y, m, d] = str.split('-').map(Number);
+    return Date.now() > new Date(y, m - 1, d, 23, 59, 59, 999).getTime();
+  }
+  const parsed = new Date(str);
+  return !isNaN(parsed.getTime()) && Date.now() > parsed.getTime();
+};
+
 const formatCleanScore = (val, fallback = 0) => {
   if (val === null || val === undefined || val === '') return fallback;
   const num = Number(val);
@@ -654,8 +665,7 @@ const StudentDashboard = () => {
         sub?.score !== null &&
         sub?.score !== undefined &&
         sub?.score !== '';
-      const isOverdue =
-        !isDone && assign.due_date && now > new Date(assign.due_date);
+      const isOverdue = !isDone && isPastEndBoundary(assign.due_date);
 
       uniqueMap.set(String(assign.id), {
         ...assign,
@@ -683,8 +693,7 @@ const StudentDashboard = () => {
       const isDone = Boolean(
         att && (att.submitted_at || (att.score !== null && att.score !== undefined))
       );
-      const isExpired =
-        !isDone && quiz.end_date && now > new Date(quiz.end_date);
+      const isExpired = !isDone && isPastEndBoundary(quiz.end_date);
 
       uniqueMap.set(String(quiz.id), {
         ...quiz,
@@ -1105,15 +1114,16 @@ const StudentDashboard = () => {
 
       if (
         !forceRefresh &&
+        Boolean(localStorage.getItem(getStatsCacheKey(currentStudentId))) &&
         STUDENT_DASH_MEM_CACHE.uid === currentStudentId &&
         cachedSt &&
         Number(cachedSt.total_courses) > 0 &&
         Array.isArray(cachedEnr) &&
         cachedEnr.length > 0 &&
-        now - STUDENT_DASH_MEM_CACHE.lastSyncedAt < 2000
+        now - STUDENT_DASH_MEM_CACHE.lastSyncedAt < 10000
       ) {
         return;
-      }
+          }
 
       if (abortControllerRef.current) {
         abortControllerRef.current.abort();
@@ -1176,7 +1186,7 @@ const StudentDashboard = () => {
             const slimEnrollments = stripHeavyBase64FromCourses(validEnrollments);
             if (
               JSON.stringify(STUDENT_DASH_MEM_CACHE.enrollments) !==
-              JSON.stringify(slimEnrollments)
+              JSON.stringify(validEnrollments)
             ) {
               setEnrollments(validEnrollments);
               STUDENT_DASH_MEM_CACHE.enrollments = validEnrollments;
@@ -1233,26 +1243,6 @@ const StudentDashboard = () => {
             }));
             setQuizzes((prev) => (prev.length === 0 ? fallbackQz : prev));
           }
-
-          runWhenIdle(() => {
-            const slimEnrollments = stripHeavyBase64FromCourses(validEnrollments);
-            try {
-              localStorage.setItem(
-                getStatsCacheKey(currentStudentId),
-                JSON.stringify(newStats)
-              );
-              if (slimEnrollments.length > 0) {
-                localStorage.setItem(
-                  getEnrollmentsCacheKey(currentStudentId),
-                  JSON.stringify(slimEnrollments)
-                );
-                localStorage.setItem(
-                  CACHE_KEY_SHARED_ENROLLMENTS,
-                  JSON.stringify(slimEnrollments)
-                );
-              }
-            } catch (e) {}
-          });
         }
       } catch (error) {
         if (error.name === 'CanceledError' || error.code === 'ERR_CANCELED') {
@@ -1270,7 +1260,7 @@ const StudentDashboard = () => {
    const handleVisibilityOrFocus = () => {
       if (
         document.visibilityState === 'visible' &&
-        Date.now() - STUDENT_DASH_MEM_CACHE.lastSyncedAt > 2000
+        Date.now() - STUDENT_DASH_MEM_CACHE.lastSyncedAt > 5000
       ) {
         fetchDashboardData(true);
       }
@@ -1280,7 +1270,7 @@ const StudentDashboard = () => {
       if (document.visibilityState === 'visible') {
         fetchDashboardData(true);
       }
-    }, 10000);
+    }, 60000);
 
     window.addEventListener('focus', handleVisibilityOrFocus);
     document.addEventListener('visibilitychange', handleVisibilityOrFocus);
@@ -1327,7 +1317,7 @@ const StudentDashboard = () => {
     },
     {
       title: t('ពិន្ទុមធ្យមភាគ', 'Average Score'),
-      value: `${averageScoreNum}%`,
+      value: scoreSummary.hasAnyGradedScore ? `${averageScoreNum}%` : '—',
       icon: ChartBarIcon,
       link: '/grades',
       cardStyle:

@@ -806,7 +806,7 @@ private function ensureQuizAnswersSchemaOnce(): void
                     foreach ($cAssigns as $ca) {
                         $subs = $gradedSubmissions->get($ca->id, collect());
                         if ($subs->isNotEmpty()) {
-                            $m = (float) ($ca->total_score ?? 20);
+                           $m = ((float) ($ca->total_score ?? 0) > 0) ? (float) $ca->total_score : 20;
                             if ($m > 0) {
                                 $earnedA += (float) $subs->max('score');
                                 $maxA += $m;
@@ -825,7 +825,9 @@ private function ensureQuizAnswersSchemaOnce(): void
                     foreach ($cQuizzes as $cq) {
                         $atts = $gradedAttempts->get($cq->id, collect());
                         if ($atts->isNotEmpty()) {
-                            $m = (float) ($cq->total_mark ?? $cq->questions_total_mark ?? 20);
+                           $m = ((float) ($cq->total_mark ?? 0) > 0)
+                            ? (float) $cq->total_mark
+                            : (((float) ($cq->questions_total_mark ?? 0) > 0) ? (float) $cq->questions_total_mark : 20);
                             if ($m > 0) {
                                 $earnedQ += (float) $atts->max('score');
                                 $maxQ += $m;
@@ -1008,12 +1010,12 @@ private function ensureQuizAnswersSchemaOnce(): void
 
             $baseQuery = Attendance::whereIn('student_id', $studentIds);
 
-            $summaryRaw = (clone $baseQuery)->selectRaw("
-                SUM(CASE WHEN LOWER(TRIM(status)) = 'present' THEN 1 ELSE 0 END) as present,
-                SUM(CASE WHEN LOWER(TRIM(status)) = 'absent' THEN 1 ELSE 0 END) as absent,
-                SUM(CASE WHEN LOWER(TRIM(status)) IN ('permission', 'excused', 'leave', 'ច្បាប់') THEN 1 ELSE 0 END) as permission,
-                SUM(CASE WHEN LOWER(TRIM(status)) = 'late' THEN 1 ELSE 0 END) as late
-            ")->first();
+           $summaryRaw = (clone $baseQuery)->selectRaw("
+            SUM(CASE WHEN LOWER(TRIM(status)) IN ('present', 'វត្តមាន') THEN 1 ELSE 0 END) as present,
+            SUM(CASE WHEN LOWER(TRIM(status)) IN ('absent', 'អវត្តមាន') THEN 1 ELSE 0 END) as absent,
+            SUM(CASE WHEN LOWER(TRIM(status)) IN ('permission', 'excused', 'leave', 'ច្បាប់') THEN 1 ELSE 0 END) as permission,
+            SUM(CASE WHEN LOWER(TRIM(status)) IN ('late', 'យឺត', 'មកយឺត') THEN 1 ELSE 0 END) as late
+        ")->first();
 
             $summary = [
                 'present' => (int) ($summaryRaw->present ?? 0),
@@ -1025,6 +1027,7 @@ private function ensureQuizAnswersSchemaOnce(): void
             $paginated = (clone $baseQuery)
                 ->with(['course.department'])
                 ->orderBy('attendance_date', 'desc')
+                ->orderBy('id', 'desc')
                 ->paginate($perPage);
 
             $rawItems = collect($paginated->items());

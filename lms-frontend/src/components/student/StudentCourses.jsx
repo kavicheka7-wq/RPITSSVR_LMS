@@ -178,26 +178,28 @@ const persistStudentCoursesFast = (uid, coursesList, metaObj) => {
           if (tchId) avatarMap[`tch_${tchId}`] = rawImg;
           if (nameKey) avatarMap[nameKey] = rawImg;
           schedulePersistTeacherAvatars();
-        } else if (!existingCached || existingCached.length > 25000) {
-          if (cid && !avatarMap[`crs_${cid}`]) {
-            avatarMap[`crs_${cid}`] = rawImg;
-          }
-          if (tchId && !avatarMap[`tch_${tchId}`]) {
-            avatarMap[`tch_${tchId}`] = rawImg;
-          }
-          if (nameKey && !avatarMap[nameKey]) {
-            avatarMap[nameKey] = rawImg;
-          }
+       } else if (
+      !existingCached ||
+      existingCached.length > 25000 ||
+      (rawImg.length <= 25000 && rawImg !== existingCached)
+    ) {
+      if (cid) avatarMap[`crs_${cid}`] = rawImg;
+      if (tchId) avatarMap[`tch_${tchId}`] = rawImg;
+      if (nameKey) avatarMap[nameKey] = rawImg;
 
-          compressTeacherAvatar(rawImg, (crispImg) => {
-            if (crispImg) {
-              if (cid) avatarMap[`crs_${cid}`] = crispImg;
-              if (tchId) avatarMap[`tch_${tchId}`] = crispImg;
-              if (nameKey) avatarMap[nameKey] = crispImg;
-              schedulePersistTeacherAvatars();
-            }
-          });
-        }
+      if (rawImg.length <= 25000) {
+        schedulePersistTeacherAvatars();
+      } else {
+        compressTeacherAvatar(rawImg, (crispImg) => {
+          if (crispImg) {
+            if (cid) avatarMap[`crs_${cid}`] = crispImg;
+            if (tchId) avatarMap[`tch_${tchId}`] = crispImg;
+            if (nameKey) avatarMap[nameKey] = crispImg;
+            schedulePersistTeacherAvatars();
+          }
+        });
+      }
+    }
       }
 
       const isHeavyBase64 =
@@ -486,7 +488,7 @@ const StudentCourses = () => {
 
         if (
           STUDENT_COURSES_MEM_CACHE.uid === currentStudentId &&
-          now - STUDENT_COURSES_MEM_CACHE.lastSyncedAt < 2000
+          now - STUDENT_COURSES_MEM_CACHE.lastSyncedAt < 10000
         ) {
           return;
         }
@@ -572,9 +574,7 @@ const StudentCourses = () => {
 
         if (page === 1) {
           STUDENT_COURSES_MEM_CACHE.uid = currentStudentId;
-          if (coursesData.length > 0) {
-            STUDENT_COURSES_MEM_CACHE.lastSyncedAt = Date.now();
-          }
+          STUDENT_COURSES_MEM_CACHE.lastSyncedAt = Date.now();
           if (hasChanged) {
             STUDENT_COURSES_MEM_CACHE.courses = coursesData;
             STUDENT_COURSES_MEM_CACHE.meta = resolvedMeta;
@@ -609,7 +609,7 @@ const StudentCourses = () => {
     const handleVisibilityOrFocus = () => {
       if (
         document.visibilityState === 'visible' &&
-        Date.now() - STUDENT_COURSES_MEM_CACHE.lastSyncedAt > 2000
+        Date.now() - STUDENT_COURSES_MEM_CACHE.lastSyncedAt > 5000
       ) {
         fetchCourses(true);
       }
@@ -619,7 +619,7 @@ const StudentCourses = () => {
       if (document.visibilityState === 'visible') {
         fetchCourses(true);
       }
-    }, 10000);
+    }, 60000);
 
     window.addEventListener('focus', handleVisibilityOrFocus);
     document.addEventListener('visibilitychange', handleVisibilityOrFocus);
@@ -1078,7 +1078,7 @@ const StudentCourses = () => {
                         className={`h-10 w-10 sm:h-12 sm:w-12 rounded-full bg-gradient-to-br ${currentInstructor.avatarBg} flex items-center justify-center font-black text-xs sm:text-sm text-white shrink-0 overflow-hidden relative ring-2 ring-white/30 shadow-md`}
                       >
                         {currentInstructor.imageUrl &&
-                        !failedAvatars[`inst_${currentInstructor.key}`] ? (
+                        failedAvatars[`inst_${currentInstructor.key}`] !== currentInstructor.imageUrl ? (
                           <img
                             src={currentInstructor.imageUrl}
                             alt={currentInstructor.name}
@@ -1088,7 +1088,7 @@ const StudentCourses = () => {
                             onError={() =>
                               setFailedAvatars((prev) => ({
                                 ...prev,
-                                [`inst_${currentInstructor.key}`]: true,
+                                [`inst_${currentInstructor.key}`]: currentInstructor.imageUrl,
                               }))
                             }
                           />
@@ -1309,7 +1309,7 @@ const StudentCourses = () => {
               const imageUrl = getImageUrl(rawImagePath);
               const avatarKey = `crs_tch_${course.id}`;
               const hasTeacherAvatar = Boolean(
-                imageUrl && !failedAvatars[avatarKey]
+                imageUrl && failedAvatars[avatarKey] !== imageUrl
               );
 
               const theme =
@@ -1429,7 +1429,7 @@ const StudentCourses = () => {
                             onError={() =>
                               setFailedAvatars((prev) => ({
                                 ...prev,
-                                [avatarKey]: true,
+                               [avatarKey]: imageUrl,
                               }))
                             }
                           />

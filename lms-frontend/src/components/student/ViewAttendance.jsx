@@ -213,20 +213,28 @@ const persistStudentAttendanceFast = (uid, attList, summaryObj, metaObj) => {
           if (tchId) avatarMap[`tch_${tchId}`] = rawImg;
           if (nameKey) avatarMap[nameKey] = rawImg;
           schedulePersistTeacherAvatars();
-        } else if (!existingCached || existingCached.length > 25000) {
-          if (cid && !avatarMap[`crs_${cid}`]) avatarMap[`crs_${cid}`] = rawImg;
-          if (tchId && !avatarMap[`tch_${tchId}`]) avatarMap[`tch_${tchId}`] = rawImg;
-          if (nameKey && !avatarMap[nameKey]) avatarMap[nameKey] = rawImg;
+       } else if (
+      !existingCached ||
+      existingCached.length > 25000 ||
+      (rawImg.length <= 25000 && rawImg !== existingCached)
+    ) {
+      if (cid) avatarMap[`crs_${cid}`] = rawImg;
+      if (tchId) avatarMap[`tch_${tchId}`] = rawImg;
+      if (nameKey) avatarMap[nameKey] = rawImg;
 
-          compressTeacherAvatar(rawImg, (crispImg) => {
-            if (crispImg) {
-              if (cid) avatarMap[`crs_${cid}`] = crispImg;
-              if (tchId) avatarMap[`tch_${tchId}`] = crispImg;
-              if (nameKey) avatarMap[nameKey] = crispImg;
-              schedulePersistTeacherAvatars();
-            }
-          });
-        }
+      if (rawImg.length <= 25000) {
+        schedulePersistTeacherAvatars();
+      } else {
+        compressTeacherAvatar(rawImg, (crispImg) => {
+          if (crispImg) {
+            if (cid) avatarMap[`crs_${cid}`] = crispImg;
+            if (tchId) avatarMap[`tch_${tchId}`] = crispImg;
+            if (nameKey) avatarMap[nameKey] = crispImg;
+            schedulePersistTeacherAvatars();
+          }
+        });
+      }
+    }
       }
 
       const isHeavyBase64 =
@@ -508,9 +516,13 @@ const ViewAttendance = () => {
   const fetchAttendance = useCallback(
     async (forceRefresh = false) => {
       if (page === 1 && !forceRefresh) {
-        const cachedList =
-          readStorageJson(getAttListCacheKey(currentStudentId), null) ||
-          readStorageJson(getAttListLegacyCacheKey(currentStudentId), null);
+       const cachedList =
+      (Array.isArray(STUDENT_ATT_MEM_CACHE.attendance) &&
+      STUDENT_ATT_MEM_CACHE.attendance.length > 0
+        ? STUDENT_ATT_MEM_CACHE.attendance
+        : null) ||
+      readStorageJson(getAttListCacheKey(currentStudentId), null) ||
+      readStorageJson(getAttListLegacyCacheKey(currentStudentId), null);
         const cachedSum =
           readStorageJson(getAttSummaryCacheKey(currentStudentId), null) ||
           readStorageJson(getAttSummaryLegacyCacheKey(currentStudentId), null);
@@ -540,7 +552,7 @@ const ViewAttendance = () => {
         STUDENT_ATT_MEM_CACHE.uid === currentStudentId &&
         Array.isArray(STUDENT_ATT_MEM_CACHE.attendance) &&
         STUDENT_ATT_MEM_CACHE.attendance.length > 0 &&
-        now - STUDENT_ATT_MEM_CACHE.lastSyncedAt < 2000
+        now - STUDENT_ATT_MEM_CACHE.lastSyncedAt < 10000
       ) {
         return;
       }
@@ -601,28 +613,34 @@ const ViewAttendance = () => {
           per_page: perPage,
         };
 
-        if (page === 1) {
-          STUDENT_ATT_MEM_CACHE.uid = currentStudentId;
-          STUDENT_ATT_MEM_CACHE.attendance = validList;
-          STUDENT_ATT_MEM_CACHE.summary = newSummary;
-          STUDENT_ATT_MEM_CACHE.meta = newMeta;
-          if (validList.length > 0) {
-            STUDENT_ATT_MEM_CACHE.lastSyncedAt = Date.now();
-          }
-        }
+        const hasChanged =
+      page !== 1 ||
+      JSON.stringify(STUDENT_ATT_MEM_CACHE.attendance) !==
+        JSON.stringify(validList) ||
+      JSON.stringify(STUDENT_ATT_MEM_CACHE.summary) !==
+        JSON.stringify(newSummary);
 
-        setAttendance(validList);
-        setSummary(newSummary);
-        setMeta(newMeta);
+    if (hasChanged) {
+      setAttendance(validList);
+      setSummary(newSummary);
+      setMeta(newMeta);
+    }
 
-        if (page === 1) {
-          persistStudentAttendanceFast(
-            currentStudentId,
-            validList,
-            newSummary,
-            newMeta
-          );
-        }
+    if (page === 1) {
+      STUDENT_ATT_MEM_CACHE.uid = currentStudentId;
+      STUDENT_ATT_MEM_CACHE.lastSyncedAt = Date.now();
+      if (hasChanged) {
+        STUDENT_ATT_MEM_CACHE.attendance = validList;
+        STUDENT_ATT_MEM_CACHE.summary = newSummary;
+        STUDENT_ATT_MEM_CACHE.meta = newMeta;
+        persistStudentAttendanceFast(
+          currentStudentId,
+          validList,
+          newSummary,
+          newMeta
+        );
+      }
+    }
       } catch (error) {
         if (error.name === 'CanceledError' || error.code === 'ERR_CANCELED') {
           return;
@@ -640,7 +658,7 @@ const ViewAttendance = () => {
    const handleVisibilityOrFocus = () => {
       if (
         document.visibilityState === 'visible' &&
-        Date.now() - STUDENT_ATT_MEM_CACHE.lastSyncedAt > 2000
+        Date.now() - STUDENT_ATT_MEM_CACHE.lastSyncedAt > 5000
       ) {
         fetchAttendance(true);
       }
@@ -650,7 +668,7 @@ const ViewAttendance = () => {
       if (document.visibilityState === 'visible') {
         fetchAttendance(true);
       }
-    }, 10000);
+    },60000);
 
     window.addEventListener('focus', handleVisibilityOrFocus);
     document.addEventListener('visibilitychange', handleVisibilityOrFocus);
@@ -714,7 +732,9 @@ const ViewAttendance = () => {
       return trimmed;
     }
     const baseUrl = (
-      import.meta.env.VITE_API_URL || 'http://localhost:8000'
+     import.meta.env.VITE_API_URL ||
+  api.defaults?.baseURL ||
+  'http://localhost:8000/api'
     ).replace(/\/api\/?$/, '');
     const cleanPath = trimmed.replace(/^\/?storage\//, '').replace(/^\/+/, '');
     return `${baseUrl}/storage/${cleanPath}`;
@@ -1211,7 +1231,7 @@ const formatAttendanceDate = useCallback(
               </div>
               <div className="min-w-0">
                 <span className="block text-base sm:text-xl font-black text-white leading-none">
-                  {attendanceRate}%
+                 {totalRecordsCount > 0 ? `${attendanceRate}%` : '—'}
                 </span>
                 <span className="block text-[11px] sm:text-xs font-bold text-blue-200/90 truncate mt-1">
                   {t('អត្រាវត្តមាន', 'Attendance Rate')}
@@ -1417,7 +1437,7 @@ const formatAttendanceDate = useCallback(
                 <th className="px-4 py-4 text-center text-[11px] font-extrabold text-gray-500 uppercase tracking-wider w-14 whitespace-nowrap">
                   {t('ល.រ', 'No')}
                 </th>
-                <th className="px-6 py-4 text-left text-[11px] font-extrabold text-gray-500 uppercase tracking-wider whitespace-nowrap sticky left-0 bg-inherit z-10">
+                <th className="px-6 py-4 text-left text-[11px] font-extrabold text-gray-500 uppercase tracking-wider whitespace-nowrap">
                   {t('មុខវិជ្ជា', 'Course')}
                 </th>
                 <th className="px-6 py-4 text-left text-[11px] font-extrabold text-gray-500 uppercase tracking-wider whitespace-nowrap">
@@ -1465,7 +1485,7 @@ const formatAttendanceDate = useCallback(
                   const teacherMeta = resolveRecordTeacherInfo(record);
                   const avatarKey = `att_t_${record.id || idx}`;
                   const hasTeacherAvatar = Boolean(
-                    teacherMeta.image && !failedAvatars[avatarKey]
+                   teacherMeta.image && failedAvatars[avatarKey] !== teacherMeta.image
                   );
 
                   const cid = String(
@@ -1499,7 +1519,7 @@ const formatAttendanceDate = useCallback(
                         {(page - 1) * perPage + idx + 1}
                       </td>
 
-                      <td className="px-6 py-4 whitespace-nowrap align-middle sticky left-0 bg-inherit z-10">
+                      <td className="px-6 py-4 whitespace-nowrap align-middle">
                         <div className="flex items-center gap-3">
                           <div className="std-att-badge-indigo h-9 w-9 rounded-xl bg-indigo-50 text-indigo-600 border border-indigo-100 flex items-center justify-center shrink-0">
                             <BookOpenIcon className="h-4 w-4 stroke-[2.2]" />
@@ -1530,7 +1550,7 @@ const formatAttendanceDate = useCallback(
                                 onError={() =>
                                   setFailedAvatars((prev) => ({
                                     ...prev,
-                                    [avatarKey]: true,
+                                   [avatarKey]: teacherMeta.image,
                                   }))
                                 }
                               />
@@ -1608,7 +1628,7 @@ const formatAttendanceDate = useCallback(
               const teacherMeta = resolveRecordTeacherInfo(record);
               const avatarKey = `mob_att_t_${record.id || idx}`;
               const hasTeacherAvatar = Boolean(
-                teacherMeta.image && !failedAvatars[avatarKey]
+               teacherMeta.image && failedAvatars[avatarKey] !== teacherMeta.image
               );
 
               const cid = String(record.course?.id || record.course_id || '');
@@ -1673,7 +1693,7 @@ const formatAttendanceDate = useCallback(
                             onError={() =>
                               setFailedAvatars((prev) => ({
                                 ...prev,
-                                [avatarKey]: true,
+                               [avatarKey]: teacherMeta.image,
                               }))
                             }
                           />
