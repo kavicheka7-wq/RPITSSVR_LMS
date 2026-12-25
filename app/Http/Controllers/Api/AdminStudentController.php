@@ -223,6 +223,26 @@ class AdminStudentController extends Controller
     }
 
     /**
+     * ✅ កំណត់យក student_id សម្រាប់ Query ដោយប្រើ user_id ជាគោល (ការពារជាន់គ្នារវាង students.id និង users.id របស់សិស្សផ្សេង)
+     */
+    private function resolveStudentLookupIds(Student $student): array
+    {
+        if (!empty($student->user_id)) {
+            return [(int) $student->user_id];
+        }
+        return [(int) $student->id];
+    }
+
+    private function clearStudentDashboardCache(?int $userId): void
+    {
+        if ($userId) {
+            Cache::forget("student_dashboard_fast_v3_{$userId}");
+            Cache::forget("student_dashboard_fast_v4_{$userId}");
+            Cache::forget("student_dashboard_fast_v5_{$userId}");
+        }
+    }
+
+    /**
      * ✅ អនុគមន៍ល្បឿនលឿន O(1) ភ្ជាប់ឈ្មោះ និងរូបថតគ្រូបង្រៀន (profile_image) ទៅឱ្យបញ្ជី Enrollments ក្នុង Query តែ ១ ដង
      */
     private function attachTeacherToEnrollments($enrollments)
@@ -284,8 +304,13 @@ class AdminStudentController extends Controller
             }
 
             $tid = $course->teacher_id;
-            $tRec = $byTeacherId->get($tid) ?? $byUserId->get($tid);
-            $uRec = $userRecords->get($tRec->user_id ?? $tid);
+           $tRec = $byUserId->get($tid);
+            $uRec = $userRecords->get($tid);
+
+            if (!$tRec && !$uRec) {
+                $tRec = $byTeacherId->get($tid);
+                $uRec = $tRec?->user_id ? $userRecords->get($tRec->user_id) : null;
+            }
 
             if (!$tRec && !$uRec) {
                 continue;
@@ -616,10 +641,7 @@ class AdminStudentController extends Controller
             $userId = $student->user_id;
             $oldImage = $student->profile_image;
 
-            $studentIds = array_values(array_unique(array_filter([
-                (int) $student->id,
-                $userId ? (int) $userId : null,
-            ])));
+           $studentIds = $this->resolveStudentLookupIds($student);
 
             DB::transaction(function () use ($student, $studentIds, $userId) {
                 // ១. លុបចម្លើយប្រឡង និងប្រវត្តិប្រឡងរបស់សិស្ស (answers -> quiz_attempts)
@@ -732,10 +754,7 @@ class AdminStudentController extends Controller
     public function getEnrollments(Student $student)
     {
         try {
-            $studentIds = array_values(array_unique(array_filter([
-                $student->user_id,
-                $student->id,
-            ])));
+           $studentIds = $this->resolveStudentLookupIds($student);
 
             $enrollments = Enrollment::with([
                 'course:id,course_code,course_name,credit,department_id,teacher_id',
@@ -761,71 +780,69 @@ class AdminStudentController extends Controller
     }
 
     public function enrollStudent(Request $request, Student $student)
-    {
-        try {
-            $validated = $request->validate([
-                'course_ids' => 'required|array',
-                'course_ids.*' => 'required|integer',
-            ]);
+{
+    try {
+        $validated = $request->validate([
+            'course_ids' => 'required|array|min:1',
+            'course_ids.*' => 'required|integer|exists:courses,id',
+        ]);
 
-            $studentIds = array_values(array_unique(array_filter([
-                $student->user_id,
-                $student->id,
-            ])));
-            $targetStudentId = $student->user_id ?: $student->id;
-            $courseIds = array_values(array_unique(array_map('intval', $validated['course_ids'])));
+        $studentIds = $this->resolveStudentLookupIds($student);
+        $targetStudentId = $studentIds[0];
+        $courseIds = array_values(array_unique(array_map('intval', $validated['course_ids'])));
 
-            $alreadyEnrolledCourseIds = Enrollment::whereIn('student_id', $studentIds)
-                ->whereIn('course_id', $courseIds)
-                ->pluck('course_id')
-                ->map(fn ($id) => (int) $id)
-                ->all();
+        $alreadyEnrolledCourseIds = Enrollment::whereIn('student_id', $studentIds)
+            ->whereIn('course_id', $courseIds)
+            ->pluck('course_id')
+            ->map(fn ($id) => (int) $id)
+            ->all();
 
-            $newCourseIds = array_values(array_diff($courseIds, $alreadyEnrolledCourseIds));
+        $newCourseIds = array_values(array_diff($courseIds, $alreadyEnrolledCourseIds));
 
-            if (!empty($newCourseIds)) {
-                $now = now();
-                $insertRows = array_map(fn ($cid) => [
-                    'student_id' => $targetStudentId,
-                    'course_id' => $cid,
-                    'enrolled_date' => $now,
-                    'status' => 'active',
-                    'created_at' => $now,
-                    'updated_at' => $now,
-                ], $newCourseIds);
+        if (!empty($newCourseIds)) {
+            $now = now();
+            $insertRows = array_map(fn ($cid) => [
+                'student_id' => $targetStudentId,
+                'course_id' => $cid,
+                'enrolled_date' => $now,
+                'status' => 'active',
+                'created_at' => $now,
+                'updated_at' => $now,
+            ], $newCourseIds);
 
-                Enrollment::insert($insertRows);
-            }
-
-            $allEnrollments = Enrollment::with([
-                'course:id,course_code,course_name,credit,department_id,teacher_id',
-                'course.department:id,department_name',
-            ])
-                ->whereIn('student_id', $studentIds)
-                ->select(['id', 'student_id', 'course_id', 'enrolled_date', 'status'])
-                ->get();
-
-            $this->attachTeacherToEnrollments($allEnrollments);
-
-            Cache::forget('admin_dashboard_stats');
-            Cache::forget('admin_overview_report');
-
-            return response()->json([
-                'data' => $allEnrollments,
-                'message' => 'បានចុះឈ្មោះមុខវិជ្ជាជូនសិស្សដោយជោគជ័យ',
-            ], 201);
-        } catch (\Illuminate\Validation\ValidationException $e) {
-            return response()->json([
-                'message' => 'សូមពិនិត្យទិន្នន័យដែលបានបញ្ចូល',
-                'errors' => $e->errors(),
-            ], 422);
-        } catch (\Throwable $e) {
-            Log::error('Error enrolling student: ' . $e->getMessage());
-            return response()->json([
-                'message' => 'មានបញ្ហាក្នុងការចុះឈ្មោះមុខវិជ្ជាឱ្យសិស្ស: ' . $e->getMessage(),
-            ], 500);
+            Enrollment::insertOrIgnore($insertRows);
         }
+
+        $allEnrollments = Enrollment::with([
+            'course:id,course_code,course_name,credit,department_id,teacher_id',
+            'course.department:id,department_name',
+        ])
+            ->whereIn('student_id', $studentIds)
+            ->select(['id', 'student_id', 'course_id', 'enrolled_date', 'status'])
+            ->get();
+
+        $this->attachTeacherToEnrollments($allEnrollments);
+
+        Cache::forget('admin_dashboard_stats');
+        Cache::forget('admin_overview_report');
+        $this->clearStudentDashboardCache($student->user_id);
+
+        return response()->json([
+            'data' => $allEnrollments,
+            'message' => 'បានចុះឈ្មោះមុខវិជ្ជាជូនសិស្សដោយជោគជ័យ',
+        ], 201);
+    } catch (\Illuminate\Validation\ValidationException $e) {
+        return response()->json([
+            'message' => 'សូមពិនិត្យទិន្នន័យដែលបានបញ្ចូល',
+            'errors' => $e->errors(),
+        ], 422);
+    } catch (\Throwable $e) {
+        Log::error('Error enrolling student: ' . $e->getMessage());
+        return response()->json([
+            'message' => 'មានបញ្ហាក្នុងការចុះឈ្មោះមុខវិជ្ជាឱ្យសិស្ស: ' . $e->getMessage(),
+        ], 500);
     }
+}
 
     public function exportAll(Request $request)
     {
@@ -1120,27 +1137,22 @@ class AdminStudentController extends Controller
             ], 500);
         }
     }
-
-    public function unenrollStudent(Student $student, $courseId)
+public function unenrollStudent(Student $student, $courseId)
     {
         try {
-            $studentIds = array_values(array_unique(array_filter([
-                $student->user_id,
-                $student->id,
-            ])));
+            $studentIds = $this->resolveStudentLookupIds($student);
 
-            $enrollment = Enrollment::whereIn('student_id', $studentIds)
+            $deletedCount = Enrollment::whereIn('student_id', $studentIds)
                 ->where('course_id', $courseId)
-                ->first();
+                ->delete();
 
-            if (!$enrollment) {
+            if ($deletedCount === 0) {
                 return response()->json(['message' => 'រកមិនឃើញទិន្នន័យនៃការចុះឈ្មោះនេះទេ'], 404);
             }
 
-            $enrollment->delete();
-
             Cache::forget('admin_dashboard_stats');
             Cache::forget('admin_overview_report');
+            $this->clearStudentDashboardCache($student->user_id);
 
             return response()->json([
                 'success' => true,

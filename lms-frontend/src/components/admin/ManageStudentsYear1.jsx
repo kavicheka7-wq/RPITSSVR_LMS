@@ -885,6 +885,9 @@ const ManageStudentsYear1 = () => {
     const [enrollCourseSearch, setEnrollCourseSearch] = useState("");
     const [enrollDeptFilter, setEnrollDeptFilter] = useState("student_dept");
     const [isEnrollingCourses, setIsEnrollingCourses] = useState(false);
+    const [enrollError, setEnrollError] = useState("");
+    const [bulkEnrollError, setBulkEnrollError] = useState("");
+    const enrollReqIdRef = useRef(0);
 
     const [showBulkEnrollModal, setShowBulkEnrollModal] = useState(false);
     const [bulkSelectedCourses, setBulkSelectedCourses] = useState([]);
@@ -1973,11 +1976,14 @@ const handleSelectAll = (e) => {
     // ============================================================================
     // 📌 ផ្នែកទី ៧៖ មុខងារចុះឈ្មោះមុខវិជ្ជាល្បឿន 0ms
     // ============================================================================
-    const openEnrollmentModal = async (student) => {
+   const openEnrollmentModal = async (student) => {
         if (!student || isTempStudentId(student.id)) return;
+        const reqId = ++enrollReqIdRef.current;
+
         setSelectedStudent(student);
         setSelectedCoursesToEnroll([]);
         setEnrollCourseSearch("");
+        setEnrollError("");
         const studentDeptId = student.department_id || student.department?.id;
         setEnrollDeptFilter(studentDeptId ? "student_dept" : "all");
 
@@ -2004,7 +2010,13 @@ const handleSelectAll = (e) => {
                 requests.push(getCachedCourses());
             }
             const [enrollmentsRes, coursesData] = await Promise.all(requests);
-            const fetchedEnrollments = enrollmentsRes.data?.data || [];
+            if (reqId !== enrollReqIdRef.current) return;
+
+            const fetchedEnrollments = Array.isArray(enrollmentsRes.data?.data)
+                ? enrollmentsRes.data.data
+                : Array.isArray(enrollmentsRes.data)
+                  ? enrollmentsRes.data
+                  : [];
             const fetchedCourses =
                 Array.isArray(coursesData) && coursesData.length > 0
                     ? coursesData
@@ -2024,7 +2036,14 @@ const handleSelectAll = (e) => {
                 fetchedCourses,
             );
         } catch (error) {
+            if (reqId !== enrollReqIdRef.current) return;
             console.error("Cannot fetch enrollment data:", error);
+            setEnrollError(
+                t(
+                    "មិនអាចទាញបញ្ជីមុខវិជ្ជារបស់សិស្សនេះបានទេ សូមសាកល្បងម្ដងទៀត!",
+                    "Could not load student enrollments. Please try again!",
+                ),
+            );
         }
     };
 
@@ -2036,6 +2055,19 @@ const handleSelectAll = (e) => {
         });
         return set;
     }, [studentEnrollments]);
+
+    const deptUnenrolledCourses = useMemo(() => {
+        if (!selectedStudent) return [];
+        const studentDeptId =
+            selectedStudent.department_id || selectedStudent.department?.id;
+        return allCourses.filter(
+            (c) =>
+                (!studentDeptId ||
+                    String(c.department_id || c.department?.id) ===
+                        String(studentDeptId)) &&
+                !enrolledCourseIdSet.has(Number(c.id)),
+        );
+    }, [allCourses, selectedStudent, enrolledCourseIdSet]);
 
     const availableCoursesForSingleStudent = useMemo(() => {
         if (!selectedStudent) return [];
@@ -2106,10 +2138,19 @@ const handleSelectAll = (e) => {
         courseIdsToEnroll,
         isDeptBulk = false,
     ) => {
-        if (!selectedStudent || courseIdsToEnroll.length === 0) return;
+        if (
+            !selectedStudent ||
+            courseIdsToEnroll.length === 0 ||
+            isEnrollingCourses
+        ) {
+            return;
+        }
 
+        const targetStudent = selectedStudent;
+        const reqId = enrollReqIdRef.current;
         const prevEnrollments = [...studentEnrollments];
-        const studentName = getStudentFullName(selectedStudent);
+        const studentName = getStudentFullName(targetStudent);
+        setEnrollError("");
 
         const optimisticNewItems = courseIdsToEnroll.map((cid) => {
             const matchedCourse =
@@ -2118,7 +2159,7 @@ const handleSelectAll = (e) => {
                 {};
             return {
                 id: `temp_${cid}_${Date.now()}`,
-                student_id: selectedStudent.user_id || selectedStudent.id,
+                student_id: targetStudent.user_id || targetStudent.id,
                 course_id: Number(cid),
                 status: "active",
                 course: matchedCourse,
@@ -2127,10 +2168,10 @@ const handleSelectAll = (e) => {
 
         const nextOptimisticList = [...prevEnrollments, ...optimisticNewItems];
         setStudentEnrollments(nextOptimisticList);
-        ADMIN_STUDENTS_Y1_MEM_CACHE.enrollmentsByStudentId[selectedStudent.id] =
+        ADMIN_STUDENTS_Y1_MEM_CACHE.enrollmentsByStudentId[targetStudent.id] =
             nextOptimisticList;
         syncStudentEnrolledDepts(
-            selectedStudent.id,
+            targetStudent.id,
             nextOptimisticList,
             allCourses,
         );
@@ -2139,23 +2180,40 @@ const handleSelectAll = (e) => {
         setIsEnrollingCourses(true);
         try {
             const res = await api.post(
-                `/admin/students/${selectedStudent.id}/enrollments`,
+                `/admin/students/${targetStudent.id}/enrollments`,
                 {
                     course_ids: courseIdsToEnroll,
                 },
             );
 
+            let authoritativeList = null;
             const serverList = res.data?.data;
-            if (Array.isArray(serverList) && serverList.length > 0) {
-                setStudentEnrollments(serverList);
-                ADMIN_STUDENTS_Y1_MEM_CACHE.enrollmentsByStudentId[
-                    selectedStudent.id
-                ] = serverList;
-                syncStudentEnrolledDepts(
-                    selectedStudent.id,
-                    serverList,
-                    allCourses,
+            if (
+                Array.isArray(serverList) &&
+                serverList.length >= nextOptimisticList.length
+            ) {
+                authoritativeList = serverList;
+            } else {
+                const latestRes = await api.get(
+                    `/admin/students/${targetStudent.id}/enrollments`,
                 );
+                authoritativeList = Array.isArray(latestRes.data?.data)
+                    ? latestRes.data.data
+                    : Array.isArray(latestRes.data)
+                      ? latestRes.data
+                      : nextOptimisticList;
+            }
+
+            ADMIN_STUDENTS_Y1_MEM_CACHE.enrollmentsByStudentId[
+                targetStudent.id
+            ] = authoritativeList;
+            syncStudentEnrolledDepts(
+                targetStudent.id,
+                authoritativeList,
+                allCourses,
+            );
+            if (reqId === enrollReqIdRef.current) {
+                setStudentEnrollments(authoritativeList);
             }
 
             pushLocalNotification({
@@ -2172,10 +2230,24 @@ const handleSelectAll = (e) => {
             });
         } catch (error) {
             console.error("Failed to enroll courses:", error);
-            setStudentEnrollments(prevEnrollments);
             ADMIN_STUDENTS_Y1_MEM_CACHE.enrollmentsByStudentId[
-                selectedStudent.id
+                targetStudent.id
             ] = prevEnrollments;
+            syncStudentEnrolledDepts(
+                targetStudent.id,
+                prevEnrollments,
+                allCourses,
+            );
+            if (reqId === enrollReqIdRef.current) {
+                setStudentEnrollments(prevEnrollments);
+                const errMsg =
+                    error.response?.data?.message ||
+                    t(
+                        "មិនអាចចុះឈ្មោះមុខវិជ្ជាបានទេ សូមពិនិត្យម្ដងទៀត!",
+                        "Failed to enroll courses. Please try again!",
+                    );
+                setEnrollError(String(errMsg));
+            }
         } finally {
             setIsEnrollingCourses(false);
         }
@@ -2187,19 +2259,8 @@ const handleSelectAll = (e) => {
     };
 
     const handleQuickEnrollAllDeptCourses = async () => {
-        if (!selectedStudent) return;
-        const studentDeptId =
-            selectedStudent.department_id || selectedStudent.department?.id;
-        const deptUnenrolled = allCourses.filter(
-            (c) =>
-                (!studentDeptId ||
-                    String(c.department_id || c.department?.id) ===
-                        String(studentDeptId)) &&
-                !enrolledCourseIdSet.has(Number(c.id)),
-        );
-
-        if (deptUnenrolled.length === 0) return;
-        const courseIds = deptUnenrolled.map((c) => Number(c.id));
+        if (!selectedStudent || deptUnenrolledCourses.length === 0) return;
+        const courseIds = deptUnenrolledCourses.map((c) => Number(c.id));
         await executeInstantEnrollment(courseIds, true);
     };
 
@@ -2207,6 +2268,7 @@ const handleSelectAll = (e) => {
         if (selectedStudents.length === 0) return;
         setBulkSelectedCourses([]);
         setBulkCourseSearch("");
+        setBulkEnrollError("");
 
         let defaultDept =
             selectedDepartment !== "all" ? String(selectedDepartment) : "all";
@@ -2270,100 +2332,163 @@ const handleSelectAll = (e) => {
 
     const handleConfirmBulkEnroll = async (e) => {
         e.preventDefault();
-        if (selectedStudents.length === 0 || bulkSelectedCourses.length === 0) {
+        if (
+            selectedStudents.length === 0 ||
+            bulkSelectedCourses.length === 0 ||
+            isBulkEnrolling
+        ) {
             return;
         }
 
         const studentsToEnroll = [...selectedStudents];
         const coursesToEnroll = [...bulkSelectedCourses];
 
-        const newlyAddedDeptIds = allCourses
-            .filter((c) => coursesToEnroll.includes(Number(c.id)))
-            .map((c) => String(c.department_id || c.department?.id || ""))
-            .filter(Boolean);
-
-        if (newlyAddedDeptIds.length > 0) {
-            setEnrolledDeptsMap((prev) => {
-                const next = { ...prev };
-                studentsToEnroll.forEach((studentId) => {
-                    const existing = Array.isArray(next[studentId])
-                        ? next[studentId]
-                        : [];
-                    next[studentId] = Array.from(
-                        new Set([...existing, ...newlyAddedDeptIds]),
-                    );
-                });
-                ADMIN_STUDENTS_Y1_MEM_CACHE.enrolledDeptsMap = next;
-                safeWriteJsonMulti(
-                    [
-                        getEnrolledDeptsMapKey(currentAdminId),
-                        CACHE_KEY_LEGACY_ENROLLED_MAP,
-                    ],
-                    next,
-                );
-                return next;
-            });
-        }
-
-        studentsToEnroll.forEach((studentId) => {
-            delete ADMIN_STUDENTS_Y1_MEM_CACHE.enrollmentsByStudentId[
-                studentId
-            ];
-        });
-
-        setShowBulkEnrollModal(false);
-        setBulkSelectedCourses([]);
-        setSelectedStudents([]);
-
+        setBulkEnrollError("");
         setIsBulkEnrolling(true);
-        try {
-            await Promise.allSettled(
-                studentsToEnroll.map((studentId) =>
-                    api.post(`/admin/students/${studentId}/enrollments`, {
-                        course_ids: coursesToEnroll,
-                    }),
-                ),
-            );
 
-            pushLocalNotification({
-                titleKm: "បានចុះឈ្មោះមុខវិជ្ជាជាក្រុមជោគជ័យ",
-                titleEn: "Bulk Course Enrollment Completed",
-                descKm: `បានដាក់មុខវិជ្ជាចំនួន ${coursesToEnroll.length} ជូនសិស្សឆ្នាំទី១ ចំនួន ${studentsToEnroll.length} នាក់។`,
-                descEn: `Assigned ${coursesToEnroll.length} courses to ${studentsToEnroll.length} Year 1 students.`,
-                category: "student",
-                link: "/students/year-1",
-            });
+        const succeededIds = [];
+        const failedIds = [];
+
+        try {
+            // ✅ បែងចែកបាញ់ម្ដង 5 នាក់ ដើម្បីកុំឱ្យស្ទះ Server ឬជាប់ Lock Database
+            const chunkSize = 5;
+            for (let i = 0; i < studentsToEnroll.length; i += chunkSize) {
+                const chunk = studentsToEnroll.slice(i, i + chunkSize);
+                const results = await Promise.allSettled(
+                    chunk.map((studentId) =>
+                        api.post(`/admin/students/${studentId}/enrollments`, {
+                            course_ids: coursesToEnroll,
+                        }),
+                    ),
+                );
+                results.forEach((res, idx) => {
+                    const sid = chunk[idx];
+                    if (res.status === "fulfilled") {
+                        succeededIds.push(sid);
+                        delete ADMIN_STUDENTS_Y1_MEM_CACHE
+                            .enrollmentsByStudentId[sid];
+                    } else {
+                        failedIds.push(sid);
+                    }
+                });
+            }
+
+            if (succeededIds.length > 0) {
+                const newlyAddedDeptIds = allCourses
+                    .filter((c) => coursesToEnroll.includes(Number(c.id)))
+                    .map((c) =>
+                        String(c.department_id || c.department?.id || ""),
+                    )
+                    .filter(Boolean);
+
+                if (newlyAddedDeptIds.length > 0) {
+                    setEnrolledDeptsMap((prev) => {
+                        const next = { ...prev };
+                        succeededIds.forEach((studentId) => {
+                            const existing = Array.isArray(next[studentId])
+                                ? next[studentId]
+                                : [];
+                            next[studentId] = Array.from(
+                                new Set([...existing, ...newlyAddedDeptIds]),
+                            );
+                        });
+                        ADMIN_STUDENTS_Y1_MEM_CACHE.enrolledDeptsMap = next;
+                        safeWriteJsonMulti(
+                            [
+                                getEnrolledDeptsMapKey(currentAdminId),
+                                CACHE_KEY_LEGACY_ENROLLED_MAP,
+                            ],
+                            next,
+                        );
+                        return next;
+                    });
+                }
+
+                pushLocalNotification({
+                    titleKm: "បានចុះឈ្មោះមុខវិជ្ជាជាក្រុមជោគជ័យ",
+                    titleEn: "Bulk Course Enrollment Completed",
+                    descKm: `បានដាក់មុខវិជ្ជាចំនួន ${coursesToEnroll.length} ជូនសិស្សឆ្នាំទី១ ចំនួន ${succeededIds.length} នាក់${
+                        failedIds.length > 0
+                            ? ` (បរាជ័យ ${failedIds.length} នាក់)`
+                            : ""
+                    }។`,
+                    descEn: `Assigned ${coursesToEnroll.length} courses to ${succeededIds.length} Year 1 students${
+                        failedIds.length > 0
+                            ? ` (${failedIds.length} failed)`
+                            : ""
+                    }.`,
+                    category: "student",
+                    link: "/students/year-1",
+                });
+            }
+
+            if (failedIds.length > 0) {
+                setSelectedStudents(failedIds);
+                setBulkEnrollError(
+                    t(
+                        `ចុះឈ្មោះមិនបានសម្រេចចំនួន ${failedIds.length} នាក់ (ជោគជ័យ ${succeededIds.length} នាក់)។ សូមសាកល្បងម្ដងទៀត!`,
+                        `Failed for ${failedIds.length} students (${succeededIds.length} succeeded). Please retry!`,
+                    ),
+                );
+            } else {
+                setShowBulkEnrollModal(false);
+                setBulkSelectedCourses([]);
+                setSelectedStudents([]);
+            }
         } catch (error) {
             console.error("Failed to bulk enroll courses:", error);
+            setBulkEnrollError(
+                t(
+                    "មានបញ្ហាក្នុងការចុះឈ្មោះមុខវិជ្ជាជាក្រុម!",
+                    "Failed to bulk enroll courses!",
+                ),
+            );
         } finally {
             setIsBulkEnrolling(false);
         }
     };
 
     const confirmUnenrollCourse = async () => {
-        if (!unenrollTarget || !selectedStudent) return;
+        if (!unenrollTarget || !selectedStudent || isEnrollingCourses) return;
+        const targetStudent = selectedStudent;
+        const reqId = enrollReqIdRef.current;
         const targetCourseId = Number(unenrollTarget);
         const prevEnrollments = [...studentEnrollments];
 
         setUnenrollTarget(null);
+        setEnrollError("");
         const updatedList = prevEnrollments.filter(
             (e) => Number(e.course_id ?? e.course?.id) !== targetCourseId,
         );
         setStudentEnrollments(updatedList);
-        ADMIN_STUDENTS_Y1_MEM_CACHE.enrollmentsByStudentId[selectedStudent.id] =
+        ADMIN_STUDENTS_Y1_MEM_CACHE.enrollmentsByStudentId[targetStudent.id] =
             updatedList;
-        syncStudentEnrolledDepts(selectedStudent.id, updatedList, allCourses);
+        syncStudentEnrolledDepts(targetStudent.id, updatedList, allCourses);
 
         try {
             await api.delete(
-                `/admin/students/${selectedStudent.id}/enrollments/${targetCourseId}`,
+                `/admin/students/${targetStudent.id}/enrollments/${targetCourseId}`,
             );
         } catch (error) {
             console.error("Failed to unenroll:", error);
-            setStudentEnrollments(prevEnrollments);
             ADMIN_STUDENTS_Y1_MEM_CACHE.enrollmentsByStudentId[
-                selectedStudent.id
+                targetStudent.id
             ] = prevEnrollments;
+            syncStudentEnrolledDepts(
+                targetStudent.id,
+                prevEnrollments,
+                allCourses,
+            );
+            if (reqId === enrollReqIdRef.current) {
+                setStudentEnrollments(prevEnrollments);
+                setEnrollError(
+                    error.response?.data?.message ||
+                        t(
+                            "មិនអាចលុបមុខវិជ្ជានេះចេញបានទេ សូមសាកល្បងម្ដងទៀត!",
+                            "Failed to remove this course. Please try again!",
+                        ),
+                );
+            }
         }
     };
 
@@ -4837,6 +4962,14 @@ const handleSelectAll = (e) => {
                         </div>
 
                         <div className="p-5 sm:p-7 overflow-y-auto flex-1 space-y-5 sm:space-y-6">
+                        {enrollError && (
+                            <div className="std-warning-box p-3.5 bg-rose-50 border border-rose-200 rounded-xl flex items-start gap-2.5 text-rose-600">
+                                <ExclamationCircleIcon className="h-5 w-5 shrink-0 mt-0.5" />
+                                <p className="text-xs font-bold leading-relaxed">
+                                    {enrollError}
+                                </p>
+                            </div>
+                        )}
                             <div className="std-enroll-box bg-gray-50 border border-gray-200 rounded-2xl p-4 sm:p-5 shadow-sm space-y-4">
                                 <div className="flex flex-wrap items-center justify-between gap-2">
                                     <h3 className="std-text-primary text-xs sm:text-sm font-extrabold text-gray-800 flex items-center gap-1.5">
@@ -4847,8 +4980,9 @@ const handleSelectAll = (e) => {
                                         )}
                                     </h3>
 
-                                    {(selectedStudent.department_id ||
-                                        selectedStudent.department?.id) && (
+                                   {(selectedStudent.department_id ||
+                                    selectedStudent.department?.id) &&
+                                    deptUnenrolledCourses.length > 0 && (
                                         <button
                                             type="button"
                                             disabled={isEnrollingCourses}
@@ -4860,8 +4994,8 @@ const handleSelectAll = (e) => {
                                             <SparklesIcon className="h-4 w-4 text-yellow-300 shrink-0" />
                                             <span>
                                                 {t(
-                                                    "ដាក់គ្រប់មុខវិជ្ជាក្នុងដេប៉ាតឺម៉ង់នេះទាំងអស់",
-                                                    "Enroll All Dept Courses",
+                                                    `ដាក់គ្រប់មុខវិជ្ជាក្នុងដេប៉ាតឺម៉ង់ (${deptUnenrolledCourses.length})`,
+                                                    `Enroll All Dept (${deptUnenrolledCourses.length})`,
                                                 )}
                                             </span>
                                         </button>
@@ -5182,21 +5316,32 @@ const handleSelectAll = (e) => {
                                                             </div>
                                                         </div>
 
-                                                        <button
-                                                            type="button"
-                                                            onClick={() =>
-                                                                setUnenrollTarget(
-                                                                    enrollment.course_id,
-                                                                )
-                                                            }
-                                                            className="std-action-delete p-2 text-rose-500 hover:text-rose-700 hover:bg-rose-50 rounded-xl transition-colors cursor-pointer"
-                                                            title={t(
-                                                                "លុបមុខវិជ្ជាចេញ",
-                                                                "Remove Course",
-                                                            )}
-                                                        >
-                                                            <TrashIcon className="h-4 w-4" />
-                                                        </button>
+                                                       <button
+                                                        type="button"
+                                                        disabled={
+                                                            isEnrollingCourses ||
+                                                            String(
+                                                                enrollment.id,
+                                                            ).startsWith(
+                                                                "temp_",
+                                                            )
+                                                        }
+                                                        onClick={() =>
+                                                            setUnenrollTarget(
+                                                                enrollment.course_id ??
+                                                                    enrollment
+                                                                        .course
+                                                                        ?.id,
+                                                            )
+                                                        }
+                                                        className="std-action-delete p-2 text-rose-500 hover:text-rose-700 hover:bg-rose-50 rounded-xl transition-colors cursor-pointer disabled:opacity-40 disabled:cursor-not-allowed"
+                                                        title={t(
+                                                            "លុបមុខវិជ្ជាចេញ",
+                                                            "Remove Course",
+                                                        )}
+                                                    >
+                                                        <TrashIcon className="h-4 w-4" />
+                                                    </button>
                                                     </div>
                                                 );
                                             },
@@ -5256,6 +5401,14 @@ const handleSelectAll = (e) => {
                             onSubmit={handleConfirmBulkEnroll}
                             className="p-5 sm:p-6 overflow-y-auto flex-1 space-y-5"
                         >
+                        {bulkEnrollError && (
+                                <div className="std-warning-box p-3.5 bg-rose-50 border border-rose-200 rounded-xl flex items-start gap-2.5 text-rose-600">
+                                    <ExclamationCircleIcon className="h-5 w-5 shrink-0 mt-0.5" />
+                                    <p className="text-xs font-bold leading-relaxed">
+                                        {bulkEnrollError}
+                                    </p>
+                                </div>
+                            )}
                             <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
                                 <div>
                                     <label className="std-label block text-xs font-bold text-gray-700 mb-1.5">
