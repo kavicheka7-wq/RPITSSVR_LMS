@@ -257,6 +257,24 @@ const getTeacherFullName = (teacher) => {
 };
 
 // ✅ ផ្គូផ្គងគ្រូបង្រៀនពីមុខវិជ្ជា ទោះបីជា course.teacher_id រក្សាទុកជា teachers.id ឬ users.id ក៏ដោយ
+const getTeacherCanonicalId = (teacher) =>
+  teacher?.user_id ?? teacher?.id ?? '';
+
+const findTeacherInList = (teachersList = [], rawTid) => {
+  if (!rawTid || !Array.isArray(teachersList) || teachersList.length === 0) {
+    return null;
+  }
+  const target = String(rawTid);
+  return (
+    teachersList.find(
+      (tItem) => tItem?.user_id && String(tItem.user_id) === target
+    ) ||
+    teachersList.find((tItem) => String(tItem?.id) === target) ||
+    null
+  );
+};
+
+// ✅ ផ្គូផ្គងគ្រូបង្រៀនដោយផ្ដល់អាទិភាពលើ user_id មុន teachers.id ការពារជាន់ឈ្មោះគ្រូ
 const resolveCourseTeacher = (course, teachersList = []) => {
   if (!course) return null;
   if (
@@ -276,15 +294,10 @@ const resolveCourseTeacher = (course, teachersList = []) => {
     return course.teacher;
   }
   const rawTid =
-    course.teacher_id || course.teacher?.id || course.teacher?.user_id;
-  if (rawTid && Array.isArray(teachersList) && teachersList.length > 0) {
-    const found = teachersList.find(
-      (tItem) =>
-        String(tItem.id) === String(rawTid) ||
-        (tItem.user_id && String(tItem.user_id) === String(rawTid))
-    );
-    if (found) return found;
-  }
+    course.teacher_id || course.teacher?.user_id || course.teacher?.id;
+  const found = findTeacherInList(teachersList, rawTid);
+  if (found) return found;
+
   if (course.teacher_name) {
     return { full_name: course.teacher_name, name: course.teacher_name };
   }
@@ -881,12 +894,7 @@ const ManageCourses = () => {
     const matchedDept = departments.find(
       (d) => String(d.id) === String(payload.department_id)
     );
-    const matchedTeacher = teachers.find(
-      (tItem) =>
-        String(tItem.id) === String(payload.teacher_id) ||
-        (tItem.user_id &&
-          String(tItem.user_id) === String(payload.teacher_id))
-    );
+    const matchedTeacher = findTeacherInList(teachers, payload.teacher_id);
 
     const formSnapshot = { ...formData };
     const editingSnapshot = editingCourse;
@@ -937,16 +945,21 @@ const ManageCourses = () => {
         );
         const serverData = response.data?.data || response.data;
         if (serverData && typeof serverData === 'object') {
-          const syncedCourse = {
-            ...optimisticUpdated,
-            ...serverData,
-            department:
-              serverData.department ||
-              matchedDept ||
-              editingSnapshot.department,
-            teacher:
-              serverData.teacher || matchedTeacher || editingSnapshot.teacher,
-          };
+         const syncedCourse = {
+        ...optimisticUpdated,
+        ...serverData,
+        department:
+          serverData.department ||
+          matchedDept ||
+          editingSnapshot.department,
+        teacher:
+          serverData.teacher || matchedTeacher || editingSnapshot.teacher,
+        teacher_profile:
+          serverData.teacher_profile ||
+          serverData.teacher ||
+          matchedTeacher ||
+          editingSnapshot.teacher_profile,
+      };
           setCourses((prev) => {
             const syncedList = stripHeavyImages(
               prev.map((c) =>
@@ -1041,12 +1054,17 @@ const ManageCourses = () => {
     try {
       const response = await api.post('/admin/courses', payload);
       const serverData = response.data?.data || response.data;
-      const createdCourse = {
-        ...optimisticNewCourse,
-        ...(serverData && typeof serverData === 'object' ? serverData : {}),
-        department: serverData?.department || matchedDept || null,
-        teacher: serverData?.teacher || matchedTeacher || null,
-      };
+     const createdCourse = {
+    ...optimisticNewCourse,
+    ...(serverData && typeof serverData === 'object' ? serverData : {}),
+    department: serverData?.department || matchedDept || null,
+    teacher: serverData?.teacher || matchedTeacher || null,
+    teacher_profile:
+      serverData?.teacher_profile ||
+      serverData?.teacher ||
+      matchedTeacher ||
+      null,
+  };
 
       setCourses((prev) => {
         const syncedList = stripHeavyImages(
@@ -1219,8 +1237,12 @@ const confirmDelete = async () => {
       fetchTeachers(true);
     }
     const matchedTeacher = resolveCourseTeacher(course, teachers);
-    const resolvedDropdownTeacherId =
-      matchedTeacher?.id || course.teacher_id || course.teacher?.id || '';
+   const resolvedDropdownTeacherId =
+      matchedTeacher?.user_id ||
+      matchedTeacher?.id ||
+      course.teacher_id ||
+      course.teacher?.id ||
+      '';
 
     setFormData({
       course_code: course.course_code || '',
@@ -1453,7 +1475,7 @@ const confirmDelete = async () => {
         (tItem.user_id && tItem.user_id.toString() === search)
       );
     });
-    return found ? found.id : null;
+    return found ? getTeacherCanonicalId(found) : null;
   };
 
   const normalizeCourseHeader = (key) => {
@@ -1617,12 +1639,7 @@ const confirmDelete = async () => {
       const matchedDept =
         departments.find((d) => String(d.id) === String(item.department_id)) ||
         null;
-      const matchedTeacher =
-        teachers.find(
-          (tItem) =>
-            String(tItem.id) === String(item.teacher_id) ||
-            (tItem.user_id && String(tItem.user_id) === String(item.teacher_id))
-        ) || null;
+      const matchedTeacher = findTeacherInList(teachers, item.teacher_id);
 
       return {
         ...item,
@@ -2442,11 +2459,14 @@ const confirmDelete = async () => {
                       <option value="" disabled>
                         {t('ជ្រើសរើសគ្រូបង្រៀន', 'Select Teacher')}
                       </option>
-                      {availableTeachersForModal.map((teacher) => (
-                        <option key={teacher.id} value={teacher.id}>
-                          {getTeacherFullName(teacher)}
-                        </option>
-                      ))}
+                      {availableTeachersForModal.map((teacher) => {
+                        const optionValue = getTeacherCanonicalId(teacher);
+                        return (
+                          <option key={teacher.id} value={optionValue}>
+                            {getTeacherFullName(teacher)}
+                          </option>
+                        );
+                      })}
                     </select>
                   </div>
                 </div>
