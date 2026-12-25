@@ -59,18 +59,63 @@ class TeacherCourseController extends Controller
         return $this->cachedTeacher;
     }
 
+   /**
+     * ✅ ពិនិត្យ Foreign Key របស់ courses.teacher_id និង enrollments.student_id តាម MySQL ជាក់ស្ដែង (Cache 24 ម៉ោង)
+     */
+    private function getCoursesTeacherFkTable(): ?string
+    {
+        return Cache::remember('lms_courses_teacher_fk_table_v1', 86400, function () {
+            try {
+                return DB::table('information_schema.KEY_COLUMN_USAGE')
+                    ->whereRaw('TABLE_SCHEMA = DATABASE()')
+                    ->where('TABLE_NAME', 'courses')
+                    ->where('COLUMN_NAME', 'teacher_id')
+                    ->whereNotNull('REFERENCED_TABLE_NAME')
+                    ->value('REFERENCED_TABLE_NAME');
+            } catch (\Throwable $e) {
+                return null;
+            }
+        });
+    }
+
+    private function getEnrollmentsStudentFkTable(): ?string
+    {
+        return Cache::remember('lms_enrollments_student_fk_table_v1', 86400, function () {
+            try {
+                return DB::table('information_schema.KEY_COLUMN_USAGE')
+                    ->whereRaw('TABLE_SCHEMA = DATABASE()')
+                    ->where('TABLE_NAME', 'enrollments')
+                    ->where('COLUMN_NAME', 'student_id')
+                    ->whereNotNull('REFERENCED_TABLE_NAME')
+                    ->value('REFERENCED_TABLE_NAME');
+            } catch (\Throwable $e) {
+                return null;
+            }
+        });
+    }
+
     /**
-     * ទាញយកបញ្ជី ID របស់គ្រូបង្រៀន (គាំទ្រទាំង teachers.id និង users.id)
+     * ទាញយក ID គ្រូបង្រៀនឱ្យត្រូវចំ Foreign Key របស់ courses.teacher_id (ការពារជាន់មុខវិជ្ជាគ្រូផ្សេង)
      */
     private function getTeacherIds($user = null): array
     {
         $user = $user ?: Auth::user();
         $teacher = $this->resolveTeacherRecord($user);
+        $fkTable = $this->getCoursesTeacherFkTable();
+
+        if ($fkTable === 'teachers') {
+            return $teacher ? [(int) $teacher->id] : ($user ? [(int) $user->id] : []);
+        }
+
+        if ($fkTable === 'users') {
+            $uid = ($teacher && $teacher->user_id) ? (int) $teacher->user_id : ($user ? (int) $user->id : null);
+            return $uid ? [$uid] : [];
+        }
 
         return array_values(array_unique(array_filter([
-            $teacher ? (int) $teacher->id : null,
             ($teacher && $teacher->user_id) ? (int) $teacher->user_id : null,
             $user ? (int) $user->id : null,
+            $teacher ? (int) $teacher->id : null,
         ])));
     }
 
@@ -93,59 +138,77 @@ class TeacherCourseController extends Controller
 }
 
 private function buildCourseYearsMap(array $courseIds): array
-{
-    if (empty($courseIds)) return [];
+    {
+        if (empty($courseIds)) return [];
 
-    $enrollments = DB::table('enrollments')
-        ->whereIn('course_id', $courseIds)
-        ->where(function ($q) {
-            $q->whereNull('status')
-              ->orWhere('status', '')
-              ->orWhereNotIn(DB::raw('LOWER(TRIM(status))'), [
-                  'inactive', 'dropped', 'cancelled', 'canceled', 'withdrawn', 'rejected',
-              ]);
-        })
-        ->get(['course_id', 'student_id']);
+        $enrollments = DB::table('enrollments')
+            ->whereIn('course_id', $courseIds)
+            ->where(function ($q) {
+                $q->whereNull('status')
+                  ->orWhere('status', '')
+                  ->orWhereNotIn(DB::raw('LOWER(TRIM(status))'), [
+                      'inactive', 'dropped', 'cancelled', 'canceled', 'withdrawn', 'rejected',
+                  ]);
+            })
+            ->get(['course_id', 'student_id']);
 
-    if ($enrollments->isEmpty()) return [];
+        if ($enrollments->isEmpty()) return [];
 
-    $rawIds = $enrollments->pluck('student_id')->filter()->map(fn ($id) => (int) $id)->unique()->values()->all();
-    if (empty($rawIds)) return [];
-    $students = DB::table('students')
-        ->select('id', 'user_id', 'batch_year', 'student_code')
-        ->whereIn('user_id', $rawIds)
-        ->orWhereIn('id', $rawIds)
-        ->get();
+        $rawIds = $enrollments->pluck('student_id')->filter()->map(fn ($id) => (int) $id)->unique()->values()->all();
+        if (empty($rawIds)) return [];
 
-    $byUserId = $students->whereNotNull('user_id')->keyBy('user_id');
-    $byId = $students->keyBy('id');
+        $fkTable = $this->getEnrollmentsStudentFkTable();
 
-    $freqByCourse = [];
-    foreach ($enrollments as $enr) {
-        $cid = (int) $enr->course_id;
-        $sid = (int) $enr->student_id;
-        $stu = $byUserId->get($sid) ?? $byId->get($sid);
-        if (!$stu) continue;
+        $studentsQuery = DB::table('students')
+            ->select('id', 'user_id', 'batch_year', 'student_code');
 
-        $y = $this->extractYearNumFromBatch($stu->batch_year ?? '')
-            ?? $this->extractYearNumFromBatch($stu->student_code ?? '');
-        if ($y) {
-            $freqByCourse[$cid][$y] = ($freqByCourse[$cid][$y] ?? 0) + 1;
+        if ($fkTable === 'students') {
+            $studentsQuery->whereIn('id', $rawIds);
+        } elseif ($fkTable === 'users') {
+            $studentsQuery->whereIn('user_id', $rawIds);
+        } else {
+            $studentsQuery->whereIn('user_id', $rawIds)->orWhereIn('id', $rawIds);
         }
-    }
 
-    $result = [];
-    foreach ($freqByCourse as $cid => $yearCounts) {
-        arsort($yearCounts);
-        $years = array_map('strval', array_keys($yearCounts));
-        sort($years);
-        $result[$cid] = [
-            'enrolled_years' => $years,
-            'primary_year' => (string) array_key_first($yearCounts),
-        ];
+        $students = $studentsQuery->get();
+
+        $byUserId = $students->whereNotNull('user_id')->keyBy('user_id');
+        $byId = $students->keyBy('id');
+
+        $freqByCourse = [];
+        foreach ($enrollments as $enr) {
+            $cid = (int) $enr->course_id;
+            $sid = (int) $enr->student_id;
+
+            if ($fkTable === 'students') {
+                $stu = $byId->get($sid);
+            } elseif ($fkTable === 'users') {
+                $stu = $byUserId->get($sid);
+            } else {
+                $stu = $byUserId->get($sid) ?? $byId->get($sid);
+            }
+
+            if (!$stu) continue;
+
+            $y = $this->extractYearNumFromBatch($stu->batch_year ?? '')
+                ?? $this->extractYearNumFromBatch($stu->student_code ?? '');
+            if ($y) {
+                $freqByCourse[$cid][$y] = ($freqByCourse[$cid][$y] ?? 0) + 1;
+            }
+        }
+
+        $result = [];
+        foreach ($freqByCourse as $cid => $yearCounts) {
+            arsort($yearCounts);
+            $years = array_map('strval', array_keys($yearCounts));
+            sort($years);
+            $result[$cid] = [
+                'enrolled_years' => $years,
+                'primary_year' => (string) array_key_first($yearCounts),
+            ];
+        }
+        return $result;
     }
-    return $result;
-}
 
 private function formatCourseItem(Course $course, ?array $yearMeta = null): array
 {
@@ -159,7 +222,7 @@ private function formatCourseItem(Course $course, ?array $yearMeta = null): arra
         'course_name' => $course->course_name,
         'credit' => (int) ($course->credit ?? 3),
         'description' => $course->description,
-        'year' => $course->year ?? $primaryYear,
+        'year' => $primaryYear ?? $course->year,
         'primary_year' => $primaryYear,
         'enrolled_years' => $enrolledYears,
         'semester' => $course->semester ?? null,

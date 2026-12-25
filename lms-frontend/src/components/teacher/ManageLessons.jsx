@@ -836,24 +836,32 @@ export default function ManageLessons() {
         }
       }
 
+      const backendPrimaryYear =
+        course.primary_year != null &&
+        ['1', '2', '3', '4'].includes(String(course.primary_year))
+          ? String(course.primary_year)
+          : null;
+
       const backendYears = Array.isArray(course.enrolled_years)
-    ? course.enrolled_years.map((y) => String(y)).filter((y) => ['1', '2', '3', '4'].includes(y))
-    : [];
+        ? course.enrolled_years
+            .map((y) => String(y))
+            .filter((y) => ['1', '2', '3', '4'].includes(y))
+        : [];
 
-  const enrolledYears =
-    Object.keys(yearFreq).length > 0
-      ? Object.keys(yearFreq).sort()
-      : Array.from(new Set(backendYears)).sort();
+      const enrolledYears =
+        backendYears.length > 0
+          ? Array.from(new Set(backendYears)).sort()
+          : Object.keys(yearFreq).sort();
 
-      // ✅ ទី១៖ ដាក់អាទិភាពលើឆ្នាំសិក្សារបស់សិស្សដែលបានចុះឈ្មោះរៀនពិតប្រាកដមុនគេ
-      let primaryYear = null;
-      if (enrolledYears.length > 0) {
-        primaryYear = enrolledYears.reduce((a, b) =>
+      // ✅ ទី១៖ ផ្ដល់អាទិភាពលើ primary_year ពិតពី Backend (ដែលឆែក Foreign Key ត្រឹមត្រូវ)
+      let primaryYear = backendPrimaryYear;
+      if (!primaryYear && Object.keys(yearFreq).length > 0) {
+        primaryYear = Object.keys(yearFreq).reduce((a, b) =>
           yearFreq[a] >= yearFreq[b] ? a : b
         );
       }
 
-      // ✅ ទី២៖ បើមិនទាន់មានសិស្សចុះឈ្មោះទេ ទើបឆែកលេខឆ្នាំពីឈ្មោះ ឬកូដមុខវិជ្ជា (មិនបង្ខំដាក់ឆ្នាំទី១ ទេ)
+      // ✅ ទី២៖ បើមិនទាន់មានសិស្សចុះឈ្មោះទេ ទើបឆែកលេខឆ្នាំពីឈ្មោះ ឬកូដមុខវិជ្ជា
       if (!primaryYear) {
         primaryYear = detectStudentYearNum({
           batch_year: `${course.year || ''} ${course.course_code || ''} ${course.course_name || ''}`,
