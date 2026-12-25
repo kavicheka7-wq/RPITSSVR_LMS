@@ -256,9 +256,40 @@ const getTeacherFullName = (teacher) => {
   );
 };
 
-// ✅ ផ្គូផ្គងគ្រូបង្រៀនពីមុខវិជ្ជា ទោះបីជា course.teacher_id រក្សាទុកជា teachers.id ឬ users.id ក៏ដោយ
-const getTeacherCanonicalId = (teacher) =>
-  teacher?.user_id ?? teacher?.id ?? '';
+// ✅ កំណត់យក teachers.id សម្រាប់ Dropdown ការពារជាន់ value រវាង teachers.id និង users.id
+const resolveDropdownTeacherRecordId = (course, teachersList = []) => {
+  if (!course) return '';
+  const tp = course.teacher_profile || course.teacher || null;
+
+  if (Array.isArray(teachersList) && teachersList.length > 0) {
+    if (tp?.email) {
+      const byEmail = teachersList.find(
+        (t) =>
+          t.email &&
+          t.email.toLowerCase() === String(tp.email).toLowerCase()
+      );
+      if (byEmail) return String(byEmail.id);
+    }
+
+    if (tp?.id && tp?.teacher_code !== undefined) {
+      const byId = teachersList.find((t) => String(t.id) === String(tp.id));
+      if (byId) return String(byId.id);
+    }
+
+    const rawTid = course.teacher_id || tp?.user_id || tp?.id;
+    if (rawTid) {
+      const byUserId = teachersList.find(
+        (t) => t.user_id && String(t.user_id) === String(rawTid)
+      );
+      if (byUserId) return String(byUserId.id);
+
+      const byId = teachersList.find((t) => String(t.id) === String(rawTid));
+      if (byId) return String(byId.id);
+    }
+  }
+
+  return String(tp?.id || course.teacher_id || '');
+};
 
 const findTeacherInList = (teachersList = [], rawTid) => {
   if (!rawTid || !Array.isArray(teachersList) || teachersList.length === 0) {
@@ -575,9 +606,7 @@ const ManageCourses = () => {
         String(tItem.department_id || tItem.department?.id) ===
           String(formData.department_id) ||
         (formData.teacher_id &&
-          (String(tItem.id) === String(formData.teacher_id) ||
-            (tItem.user_id &&
-              String(tItem.user_id) === String(formData.teacher_id))))
+          String(tItem.id) === String(formData.teacher_id))
     );
     return deptTeachers.length > 0 ? deptTeachers : teachers;
   }, [teachers, formData.department_id, formData.teacher_id]);
@@ -842,7 +871,7 @@ const ManageCourses = () => {
     }
   };
 
- const handleSubmit = async (e) => {
+  const handleSubmit = async (e) => {
     e.preventDefault();
     if (isSubmitting) return;
     setFormError('');
@@ -894,7 +923,14 @@ const ManageCourses = () => {
     const matchedDept = departments.find(
       (d) => String(d.id) === String(payload.department_id)
     );
-    const matchedTeacher = findTeacherInList(teachers, payload.teacher_id);
+    const matchedTeacher =
+      teachers.find(
+        (tItem) => String(tItem.id) === String(payload.teacher_id)
+      ) || findTeacherInList(teachers, payload.teacher_id);
+
+    if (matchedTeacher?.id) {
+      payload.teacher_record_id = Number(matchedTeacher.id);
+    }
 
     const formSnapshot = { ...formData };
     const editingSnapshot = editingCourse;
@@ -945,21 +981,21 @@ const ManageCourses = () => {
         );
         const serverData = response.data?.data || response.data;
         if (serverData && typeof serverData === 'object') {
-         const syncedCourse = {
-        ...optimisticUpdated,
-        ...serverData,
-        department:
-          serverData.department ||
-          matchedDept ||
-          editingSnapshot.department,
-        teacher:
-          serverData.teacher || matchedTeacher || editingSnapshot.teacher,
-        teacher_profile:
-          serverData.teacher_profile ||
-          serverData.teacher ||
-          matchedTeacher ||
-          editingSnapshot.teacher_profile,
-      };
+          const syncedCourse = {
+            ...optimisticUpdated,
+            ...serverData,
+            department:
+              serverData.department ||
+              matchedDept ||
+              editingSnapshot.department,
+            teacher:
+              serverData.teacher || matchedTeacher || editingSnapshot.teacher,
+            teacher_profile:
+              serverData.teacher_profile ||
+              serverData.teacher ||
+              matchedTeacher ||
+              editingSnapshot.teacher_profile,
+          };
           setCourses((prev) => {
             const syncedList = stripHeavyImages(
               prev.map((c) =>
@@ -1054,17 +1090,17 @@ const ManageCourses = () => {
     try {
       const response = await api.post('/admin/courses', payload);
       const serverData = response.data?.data || response.data;
-     const createdCourse = {
-    ...optimisticNewCourse,
-    ...(serverData && typeof serverData === 'object' ? serverData : {}),
-    department: serverData?.department || matchedDept || null,
-    teacher: serverData?.teacher || matchedTeacher || null,
-    teacher_profile:
-      serverData?.teacher_profile ||
-      serverData?.teacher ||
-      matchedTeacher ||
-      null,
-  };
+      const createdCourse = {
+        ...optimisticNewCourse,
+        ...(serverData && typeof serverData === 'object' ? serverData : {}),
+        department: serverData?.department || matchedDept || null,
+        teacher: serverData?.teacher || matchedTeacher || null,
+        teacher_profile:
+          serverData?.teacher_profile ||
+          serverData?.teacher ||
+          matchedTeacher ||
+          null,
+      };
 
       setCourses((prev) => {
         const syncedList = stripHeavyImages(
@@ -1127,7 +1163,7 @@ const ManageCourses = () => {
     setShowDeleteModal(true);
   };
 
-const confirmDelete = async () => {
+  const confirmDelete = async () => {
     if (!courseToDelete || isTempCourseId(courseToDelete.id)) return;
 
     const targetCourse = courseToDelete;
@@ -1236,13 +1272,10 @@ const confirmDelete = async () => {
     if (!teachers || teachers.length === 0) {
       fetchTeachers(true);
     }
-    const matchedTeacher = resolveCourseTeacher(course, teachers);
-   const resolvedDropdownTeacherId =
-      matchedTeacher?.user_id ||
-      matchedTeacher?.id ||
-      course.teacher_id ||
-      course.teacher?.id ||
-      '';
+    const resolvedDropdownTeacherId = resolveDropdownTeacherRecordId(
+      course,
+      teachers
+    );
 
     setFormData({
       course_code: course.course_code || '',
@@ -1475,7 +1508,7 @@ const confirmDelete = async () => {
         (tItem.user_id && tItem.user_id.toString() === search)
       );
     });
-    return found ? getTeacherCanonicalId(found) : null;
+    return found ? String(found.id) : null;
   };
 
   const normalizeCourseHeader = (key) => {
@@ -1621,7 +1654,7 @@ const confirmDelete = async () => {
     reader.readAsArrayBuffer(file);
   };
 
- const handleConfirmImport = async () => {
+  const handleConfirmImport = async () => {
     if (!importPreview || importPreview.length === 0 || isImporting) return;
     const validItems = importPreview
       .filter((r) => r.isValid)
@@ -1639,7 +1672,10 @@ const confirmDelete = async () => {
       const matchedDept =
         departments.find((d) => String(d.id) === String(item.department_id)) ||
         null;
-      const matchedTeacher = findTeacherInList(teachers, item.teacher_id);
+      const matchedTeacher =
+        teachers.find(
+          (tItem) => String(tItem.id) === String(item.teacher_id)
+        ) || findTeacherInList(teachers, item.teacher_id);
 
       return {
         ...item,
@@ -1668,7 +1704,10 @@ const confirmDelete = async () => {
     try {
       const results = await Promise.allSettled(
         validItems.map((coursePayload) =>
-          api.post('/admin/courses', coursePayload)
+          api.post('/admin/courses', {
+            ...coursePayload,
+            teacher_record_id: Number(coursePayload.teacher_id),
+          })
         )
       );
       const successCount = results.filter(
@@ -2459,14 +2498,11 @@ const confirmDelete = async () => {
                       <option value="" disabled>
                         {t('ជ្រើសរើសគ្រូបង្រៀន', 'Select Teacher')}
                       </option>
-                      {availableTeachersForModal.map((teacher) => {
-                        const optionValue = getTeacherCanonicalId(teacher);
-                        return (
-                          <option key={teacher.id} value={optionValue}>
-                            {getTeacherFullName(teacher)}
-                          </option>
-                        );
-                      })}
+                      {availableTeachersForModal.map((teacher) => (
+                        <option key={teacher.id} value={String(teacher.id)}>
+                          {getTeacherFullName(teacher)}
+                        </option>
+                      ))}
                     </select>
                   </div>
                 </div>

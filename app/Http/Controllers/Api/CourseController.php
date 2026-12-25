@@ -19,6 +19,26 @@ use Illuminate\Validation\ValidationException;
 
 class CourseController extends Controller
 {
+
+
+/**
+     * ✅ ពិនិត្យ Foreign Key របស់តារាង courses.teacher_id ដោយស្វ័យប្រវត្តិ (Cache 24 ម៉ោង)
+     */
+    private function getCoursesTeacherFkTable(): ?string
+    {
+        return Cache::remember('lms_courses_teacher_fk_table_v1', 86400, function () {
+            try {
+                return DB::table('information_schema.KEY_COLUMN_USAGE')
+                    ->whereRaw('TABLE_SCHEMA = DATABASE()')
+                    ->where('TABLE_NAME', 'courses')
+                    ->where('COLUMN_NAME', 'teacher_id')
+                    ->whereNotNull('REFERENCED_TABLE_NAME')
+                    ->value('REFERENCED_TABLE_NAME');
+            } catch (\Throwable $e) {
+                return null;
+            }
+        });
+    }
     /**
      * ✅ ផ្គូផ្គង និងបំពេញព័ត៌មានគ្រូបង្រៀនសម្រាប់បញ្ជីមុខវិជ្ជា ក្នុងល្បឿនលឿនបំផុត (O(1) Map Lookup ដោយមិនទាញ Base64 ធំៗឱ្យយឺត API)
      */
@@ -66,14 +86,26 @@ class CourseController extends Controller
                 ->keyBy('id')
             : collect();
 
+       $fkTable = $this->getCoursesTeacherFkTable();
+
         foreach ($collection as $course) {
             $tid = $course->teacher_id;
-           $tProfile = $mapByUserId->get($tid);
-            $uProfile = $usersMap->get($tid);
 
-            if (!$tProfile && !$uProfile) {
-                $tProfile = $mapById->get($tid);
-                $uProfile = $tProfile?->user_id ? $usersMap->get($tProfile->user_id) : null;
+            if ($fkTable === 'teachers') {
+                $tProfile = $mapById->get($tid) ?? $mapByUserId->get($tid);
+                $uProfile = $tProfile?->user_id
+                    ? $usersMap->get($tProfile->user_id)
+                    : $usersMap->get($tid);
+            } else {
+                $tProfile = $mapByUserId->get($tid);
+                $uProfile = $usersMap->get($tid);
+
+                if (!$tProfile && !$uProfile) {
+                    $tProfile = $mapById->get($tid);
+                    $uProfile = $tProfile?->user_id
+                        ? $usersMap->get($tProfile->user_id)
+                        : null;
+                }
             }
 
             if (!$tProfile && !$uProfile) {
@@ -102,22 +134,50 @@ class CourseController extends Controller
      * កំណត់យក teacher_id ដែលត្រឹមត្រូវ ទោះបីជា Frontend បញ្ជូន teachers.id ឬ users.id មកក៏ដោយ
      * និងការពារកំហុស SQLSTATE[23000] 1452 Foreign Key Constraint (courses_teacher_id_foreign -> users.id)
      */
-    private function resolveValidTeacherId($rawTeacherId): ?int
+    private function resolveValidTeacherId($rawTeacherId, $teacherRecordId = null): ?int
     {
-        if (empty($rawTeacherId)) {
+        if (empty($rawTeacherId) && empty($teacherRecordId)) {
             return null;
         }
 
-       $teacherRow = Teacher::where('user_id', $rawTeacherId)->first()
-            ?? Teacher::find($rawTeacherId);
+        $fkTable = $this->getCoursesTeacherFkTable();
+
+        // ១. បើ Frontend ផ្ញើ teacher_record_id (teachers.id) មកច្បាស់ ឱ្យចាប់ចំជួរគ្រូនោះតែម្ដង
+        $teacherRow = null;
+        if (!empty($teacherRecordId)) {
+            $teacherRow = Teacher::find($teacherRecordId);
+        }
+
+        if (!$teacherRow && !empty($rawTeacherId)) {
+            if ($fkTable === 'teachers') {
+                $teacherRow = Teacher::find($rawTeacherId)
+                    ?? Teacher::where('user_id', $rawTeacherId)->first();
+            } else {
+                $teacherRow = Teacher::where('user_id', $rawTeacherId)->first()
+                    ?? Teacher::find($rawTeacherId);
+            }
+        }
+
         if ($teacherRow) {
-            if (!empty($teacherRow->user_id) && User::where('id', $teacherRow->user_id)->exists()) {
-                return (int) $teacherRow->user_id;
+            if ($fkTable === 'teachers') {
+                return (int) $teacherRow->id;
             }
 
-            $linkedUser = null;
-            if (!empty($teacherRow->email)) {
-                $linkedUser = User::where('email', $teacherRow->email)->first();
+            $linkedUser = !empty($teacherRow->user_id)
+                ? User::find($teacherRow->user_id)
+                : null;
+            $teacherEmail = strtolower(trim((string) ($teacherRow->email ?? '')));
+
+            // ✅ បើ user_id ចាស់ភ្ជាប់ច្រឡំទៅ User ដែលមានអ៊ីមែលផ្សេង ឱ្យរកតាមអ៊ីមែលពិតរបស់គ្រូវិញ
+            if ($linkedUser && $teacherEmail !== '') {
+                $linkedEmail = strtolower(trim((string) ($linkedUser->email ?? '')));
+                if ($linkedEmail !== '' && $linkedEmail !== $teacherEmail) {
+                    $linkedUser = null;
+                }
+            }
+
+            if (!$linkedUser && $teacherEmail !== '') {
+                $linkedUser = User::whereRaw('LOWER(TRIM(email)) = ?', [$teacherEmail])->first();
             }
 
             if (!$linkedUser) {
@@ -125,7 +185,7 @@ class CourseController extends Controller
                     'role_id'    => $teacherRow->role_id ?? 2,
                     'first_name' => $teacherRow->first_name ?? 'Teacher',
                     'last_name'  => $teacherRow->last_name ?? '',
-                    'email'      => $teacherRow->email ?: ('teacher_' . $teacherRow->id . '_' . time() . '@lms.local'),
+                    'email'      => $teacherEmail ?: ('teacher_' . $teacherRow->id . '_' . time() . '@lms.local'),
                     'password'   => !empty($teacherRow->password) ? $teacherRow->password : Hash::make('12345678'),
                     'phone'      => $teacherRow->phone ?? null,
                     'gender'     => $teacherRow->gender ?? null,
@@ -133,7 +193,7 @@ class CourseController extends Controller
                 ]);
             }
 
-            if ($linkedUser) {
+            if ($linkedUser && (int) $teacherRow->user_id !== (int) $linkedUser->id) {
                 $teacherRow->user_id = $linkedUser->id;
                 $teacherRow->saveQuietly();
             }
@@ -263,12 +323,10 @@ class CourseController extends Controller
 
             $validated = $request->validate($rules);
 
-            $resolvedTeacherId = $this->resolveValidTeacherId($validated['teacher_id']);
-            if (!$resolvedTeacherId) {
-                throw ValidationException::withMessages([
-                    'teacher_id' => ['គ្រូបង្រៀនដែលបានជ្រើសរើសមិនមានក្នុងប្រព័ន្ធទេ!'],
-                ]);
-            }
+           $resolvedTeacherId = $this->resolveValidTeacherId(
+                $validated['teacher_id'],
+                $request->input('teacher_record_id')
+            );
 
             $validated['course_code'] = trim($validated['course_code']);
             $validated['course_name'] = trim($validated['course_name']);
@@ -347,12 +405,10 @@ class CourseController extends Controller
 
             $validated = $request->validate($rules);
 
-            $resolvedTeacherId = $this->resolveValidTeacherId($validated['teacher_id']);
-            if (!$resolvedTeacherId) {
-                throw ValidationException::withMessages([
-                    'teacher_id' => ['គ្រូបង្រៀនដែលបានជ្រើសរើសមិនមានក្នុងប្រព័ន្ធទេ!'],
-                ]);
-            }
+           $resolvedTeacherId = $this->resolveValidTeacherId(
+                $validated['teacher_id'],
+                $request->input('teacher_record_id')
+            );
 
             $oldTeacherId = $course->teacher_id;
 
