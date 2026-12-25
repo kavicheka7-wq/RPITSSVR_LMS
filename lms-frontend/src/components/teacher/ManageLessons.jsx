@@ -948,11 +948,6 @@ export default function ManageLessons() {
     counts[String(courseYear)] += 1;
   }
 
-     yearsToCount.forEach((y) => {
-        if (counts[y] !== undefined) {
-          counts[y] += 1;
-        }
-      });
     });
     return counts;
   }, [lessons, enrichedCourses]);
