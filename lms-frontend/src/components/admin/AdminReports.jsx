@@ -181,8 +181,11 @@ const computeAcademicRowMetrics = (g) => {
     (v) => v !== null
   );
 
-  const rawFinal =
-    g?.final_score !== null && g?.final_score !== undefined && g?.final_score !== ''
+ const rawFinal =
+    g?.final_score !== null &&
+    g?.final_score !== undefined &&
+    g?.final_score !== '' &&
+    !isNaN(Number(g.final_score))
       ? Math.round(Number(g.final_score) * 100) / 100
       : null;
 
@@ -214,8 +217,12 @@ const computeAcademicRowMetrics = (g) => {
 
 const pushLocalNotification = (notif) => {
   try {
-    const userObjStr = localStorage.getItem('auth_user') || localStorage.getItem('user');
-    let uid = 'default';
+   const userObjStr =
+      sessionStorage.getItem('auth_user') ||
+      sessionStorage.getItem('user') ||
+      localStorage.getItem('auth_user') ||
+      localStorage.getItem('user');
+   let uid = 'default';
     let role = 'admin';
     if (userObjStr) {
       const userObj = JSON.parse(userObjStr);
@@ -478,7 +485,7 @@ const AdminReports = () => {
         activeTab === 'overview' &&
         ADMIN_REPORTS_MEM_CACHE.uid === currentAdminId &&
         ADMIN_REPORTS_MEM_CACHE.overview &&
-        Date.now() - ADMIN_REPORTS_MEM_CACHE.lastSyncedOverviewAt < 2000
+        Date.now() - ADMIN_REPORTS_MEM_CACHE.lastSyncedOverviewAt < 10000
       ) {
         return;
       }
@@ -647,7 +654,7 @@ const AdminReports = () => {
     const handleVisibilityOrFocus = () => {
       if (
         document.visibilityState === 'visible' &&
-        Date.now() - lastSyncedTabAtRef.current > 2000
+        Date.now() - lastSyncedTabAtRef.current > 5000
       ) {
         fetchReportData(true);
       }
@@ -657,7 +664,7 @@ const AdminReports = () => {
       if (document.visibilityState === 'visible') {
         fetchReportData(true);
       }
-    }, 10000);
+    }, 60000);
 
     window.addEventListener('focus', handleVisibilityOrFocus);
     document.addEventListener('visibilitychange', handleVisibilityOrFocus);
@@ -835,10 +842,11 @@ const AdminReports = () => {
     1,
     Math.ceil(filteredAttendanceCourses.length / attendancePerPage)
   );
+  const safeAttendancePage = Math.min(attendancePage, attendanceTotalPages);
   const paginatedAttendanceCourses = useMemo(() => {
-    const start = (attendancePage - 1) * attendancePerPage;
+    const start = (safeAttendancePage - 1) * attendancePerPage;
     return filteredAttendanceCourses.slice(start, start + attendancePerPage);
-  }, [filteredAttendanceCourses, attendancePage]);
+  }, [filteredAttendanceCourses, safeAttendancePage]);
 
   const enrichedAcademicRows = useMemo(() => {
     const rows = Array.isArray(academicData?.data) ? academicData.data : [];
@@ -1975,7 +1983,7 @@ const AdminReports = () => {
                         <th className="px-6 py-4 text-left text-[11px] font-bold text-gray-500 uppercase tracking-wider whitespace-nowrap">
                           {t('លេខកូដសិស្ស', 'Student Code')}
                         </th>
-                        <th className="px-6 py-4 text-left text-[11px] font-bold text-gray-500 uppercase tracking-wider whitespace-nowrap sticky left-0 bg-inherit z-10">
+                        <th className="px-6 py-4 text-left text-[11px] font-bold text-gray-500 uppercase tracking-wider whitespace-nowrap">
                           {t('ឈ្មោះសិស្ស', 'Student Name')}
                         </th>
                         <th className="px-6 py-4 text-left text-[11px] font-bold text-gray-500 uppercase tracking-wider whitespace-nowrap">
@@ -2014,7 +2022,7 @@ const AdminReports = () => {
                               <td className="px-6 py-4 whitespace-nowrap text-sm font-bold text-blue-600">
                                 {item.student_code || '—'}
                               </td>
-                              <td className="px-6 py-4 whitespace-nowrap sticky left-0 bg-inherit z-10">
+                              <td className="px-6 py-4 whitespace-nowrap">
                                 <div>
                                   <div className="rep-text-primary font-extrabold text-gray-900 text-sm">
                                     {item.student_name || '—'}
@@ -2516,7 +2524,7 @@ const AdminReports = () => {
 
                   <Pagination
                     meta={{
-                      current_page: attendancePage,
+                      current_page: safeAttendancePage,
                       last_page: attendanceTotalPages,
                       total: filteredAttendanceCourses.length,
                     }}
@@ -2798,7 +2806,7 @@ const AdminReports = () => {
                         <th className="px-6 py-4 text-left text-[11px] font-bold text-gray-500 uppercase tracking-wider whitespace-nowrap">
                           {t('លេខកូដសិស្ស', 'Student Code')}
                         </th>
-                        <th className="px-6 py-4 text-left text-[11px] font-bold text-gray-500 uppercase tracking-wider whitespace-nowrap sticky left-0 bg-inherit z-10">
+                        <th className="px-6 py-4 text-left text-[11px] font-bold text-gray-500 uppercase tracking-wider whitespace-nowrap">
                           {t('ឈ្មោះសិស្ស', 'Student Name')}
                         </th>
                         <th className="px-6 py-4 text-left text-[11px] font-bold text-gray-500 uppercase tracking-wider whitespace-nowrap">
@@ -2839,7 +2847,7 @@ const AdminReports = () => {
                               <td className="px-6 py-4 whitespace-nowrap text-sm font-bold text-blue-600">
                                 {g.student_code || '—'}
                               </td>
-                              <td className="rep-text-primary px-6 py-4 whitespace-nowrap text-sm font-extrabold text-gray-900 sticky left-0 bg-inherit z-10">
+                              <td className="rep-text-primary px-6 py-4 whitespace-nowrap text-sm font-extrabold text-gray-900">
                                 <div>
                                   <div className="rep-text-primary font-extrabold text-gray-900 text-sm">
                                     {g.student_name || '—'}

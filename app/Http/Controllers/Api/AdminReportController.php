@@ -105,7 +105,7 @@ class AdminReportController extends Controller
     /**
      * ទាញព័ត៌មានសិស្សដោយមិនទាញ profile_image និងផ្គូផ្គងទាំង user_id និង id
      */
-    private function getStudentProfilesMap(array $studentIds): Collection
+   private function getStudentProfilesMap(array $studentIds): Collection
     {
         if (empty($studentIds)) {
             return collect();
@@ -113,15 +113,17 @@ class AdminReportController extends Controller
 
         $profiles = Student::whereIn('user_id', $studentIds)
             ->orWhereIn('id', $studentIds)
-            ->select('id', 'user_id', 'student_code', 'gender', 'batch_year', 'study_shift')
+            ->select('id', 'user_id', 'first_name', 'last_name', 'email', 'student_code', 'gender', 'batch_year', 'study_shift')
             ->get();
 
         $map = collect();
         foreach ($profiles as $profile) {
+            $map->put($profile->id, $profile);
+        }
+        foreach ($profiles as $profile) {
             if ($profile->user_id) {
                 $map->put($profile->user_id, $profile);
             }
-            $map->put($profile->id, $profile);
         }
 
         return $map;
@@ -142,9 +144,9 @@ class AdminReportController extends Controller
 
             $attendanceStats = Attendance::selectRaw("
                 COUNT(*) as total,
-                SUM(CASE WHEN LOWER(status) = 'present' THEN 1 ELSE 0 END) as present,
-                SUM(CASE WHEN LOWER(status) = 'late' THEN 1 ELSE 0 END) as late,
-                SUM(CASE WHEN LOWER(status) = 'permission' THEN 1 ELSE 0 END) as permission
+                SUM(CASE WHEN LOWER(TRIM(status)) IN ('present', 'វត្តមាន') THEN 1 ELSE 0 END) as present,
+                SUM(CASE WHEN LOWER(TRIM(status)) IN ('late', 'យឺត', 'មកយឺត') THEN 1 ELSE 0 END) as late,
+                SUM(CASE WHEN LOWER(TRIM(status)) IN ('permission', 'excused', 'leave', 'ច្បាប់') THEN 1 ELSE 0 END) as permission
             ")->first();
 
             $overallAttendanceRate = $this->calculateAttendanceRate(
@@ -171,7 +173,7 @@ class AdminReportController extends Controller
                 DB::raw("DATE_FORMAT(created_at, '%Y-%m') as month"),
                 DB::raw('COUNT(*) as count')
             )
-                ->where('created_at', '>=', now()->subMonths(6))
+               ->where('created_at', '>=', now()->subMonths(5)->startOfMonth())
                 ->groupBy('month')
                 ->orderBy('month', 'asc')
                 ->get()
@@ -209,8 +211,19 @@ class AdminReportController extends Controller
     {
         $baseQuery = $this->applyCommonFilters(Enrollment::query(), $request);
 
-        if ($request->filled('status')) {
-            $baseQuery->where('status', $request->status);
+       if ($request->filled('status')) {
+            $statusFilter = strtolower(trim((string) $request->status));
+            if ($statusFilter === 'active') {
+                $baseQuery->where(function ($q) {
+                    $q->where('status', 'active')
+                        ->orWhereNull('status')
+                        ->orWhere('status', '');
+                });
+            } elseif ($statusFilter === 'dropped') {
+                $baseQuery->whereIn('status', ['dropped', 'inactive', 'cancelled']);
+            } else {
+                $baseQuery->where('status', $statusFilter);
+            }
         }
 
         $summaryRow = (clone $baseQuery)->selectRaw("
@@ -251,7 +264,7 @@ class AdminReportController extends Controller
             return [
                 'id' => $enr->id,
                 'student_id' => $enr->student_id,
-                'student_name' => $this->formatFullName($studentUser),
+               'student_name' => $this->formatFullName($studentUser ?: $studentProfile),
                 'student_code' => $studentProfile->student_code ?? ('STD-' . $enr->student_id),
                 'gender' => $studentProfile->gender ?? $studentUser->gender ?? null,
                 'batch_year' => $studentProfile->batch_year ?? null,
@@ -296,12 +309,12 @@ class AdminReportController extends Controller
             ->when($request->filled('date_from'), fn ($q) => $q->whereDate('attendance_date', '>=', $request->date_from))
             ->when($request->filled('date_to'), fn ($q) => $q->whereDate('attendance_date', '<=', $request->date_to));
 
-        $summaryRaw = (clone $baseQuery)->selectRaw("
+       $summaryRaw = (clone $baseQuery)->selectRaw("
             COUNT(*) as total_records,
-            SUM(CASE WHEN LOWER(status) = 'present' THEN 1 ELSE 0 END) as present,
-            SUM(CASE WHEN LOWER(status) = 'absent' THEN 1 ELSE 0 END) as absent,
-            SUM(CASE WHEN LOWER(status) = 'late' THEN 1 ELSE 0 END) as late,
-            SUM(CASE WHEN LOWER(status) = 'permission' THEN 1 ELSE 0 END) as permission
+            SUM(CASE WHEN LOWER(TRIM(status)) IN ('present', 'វត្តមាន') THEN 1 ELSE 0 END) as present,
+            SUM(CASE WHEN LOWER(TRIM(status)) IN ('absent', 'អវត្តមាន') THEN 1 ELSE 0 END) as absent,
+            SUM(CASE WHEN LOWER(TRIM(status)) IN ('late', 'យឺត', 'មកយឺត') THEN 1 ELSE 0 END) as late,
+            SUM(CASE WHEN LOWER(TRIM(status)) IN ('permission', 'excused', 'leave', 'ច្បាប់') THEN 1 ELSE 0 END) as permission
         ")->first();
 
         $totalRecords = (int) ($summaryRaw->total_records ?? 0);
@@ -313,10 +326,10 @@ class AdminReportController extends Controller
         $attendanceSubquery = Attendance::selectRaw("
             course_id,
             COUNT(*) as total,
-            SUM(CASE WHEN LOWER(status) = 'present' THEN 1 ELSE 0 END) as present,
-            SUM(CASE WHEN LOWER(status) = 'absent' THEN 1 ELSE 0 END) as absent,
-            SUM(CASE WHEN LOWER(status) = 'late' THEN 1 ELSE 0 END) as late,
-            SUM(CASE WHEN LOWER(status) = 'permission' THEN 1 ELSE 0 END) as permission
+            SUM(CASE WHEN LOWER(TRIM(status)) IN ('present', 'វត្តមាន') THEN 1 ELSE 0 END) as present,
+            SUM(CASE WHEN LOWER(TRIM(status)) IN ('absent', 'អវត្តមាន') THEN 1 ELSE 0 END) as absent,
+            SUM(CASE WHEN LOWER(TRIM(status)) IN ('late', 'យឺត', 'មកយឺត') THEN 1 ELSE 0 END) as late,
+            SUM(CASE WHEN LOWER(TRIM(status)) IN ('permission', 'excused', 'leave', 'ច្បាប់') THEN 1 ELSE 0 END) as permission
         ")
             ->when($request->filled('date_from'), fn ($q) => $q->whereDate('attendance_date', '>=', $request->date_from))
             ->when($request->filled('date_to'), fn ($q) => $q->whereDate('attendance_date', '<=', $request->date_to))
@@ -353,11 +366,13 @@ class AdminReportController extends Controller
                 ->orWhereIn('id', $relevantTeacherIds)
                 ->get();
 
+           foreach ($teachers as $teacher) {
+                $teachersMap->put($teacher->id, $teacher);
+            }
             foreach ($teachers as $teacher) {
                 if ($teacher->user_id) {
                     $teachersMap->put($teacher->user_id, $teacher);
                 }
-                $teachersMap->put($teacher->id, $teacher);
             }
         }
 
@@ -454,7 +469,7 @@ class AdminReportController extends Controller
             return [
                 'id' => $g->id,
                 'student_id' => $g->student_id,
-                'student_name' => $this->formatFullName($studentUser),
+               'student_name' => $this->formatFullName($studentUser ?: $studentProfile),
                 'student_code' => $studentProfile->student_code ?? ('STD-' . $g->student_id),
                 'gender' => $studentProfile->gender ?? $studentUser->gender ?? null,
                 'batch_year' => $studentProfile->batch_year ?? null,
@@ -462,11 +477,11 @@ class AdminReportController extends Controller
                 'course_name' => $g->course->course_name ?? 'N/A',
                 'course_code' => $g->course->course_code ?? 'N/A',
                 'department_name' => $g->course->department->department_name ?? 'N/A',
-                'assignment_score' => round((float) ($g->assignment_score ?? 0), 2),
-                'quiz_score' => round((float) ($g->quiz_score ?? 0), 2),
-                'midterm_score' => round((float) ($g->midterm_score ?? 0), 2),
-                'exam_score' => round((float) ($g->exam_score ?? 0), 2),
-                'final_score' => round((float) ($g->final_score ?? 0), 2),
+               'assignment_score' => $g->assignment_score !== null ? round((float) $g->assignment_score, 2) : null,
+                'quiz_score' => $g->quiz_score !== null ? round((float) $g->quiz_score, 2) : null,
+                'midterm_score' => $g->midterm_score !== null ? round((float) $g->midterm_score, 2) : null,
+                'exam_score' => $g->exam_score !== null ? round((float) $g->exam_score, 2) : null,
+                'final_score' => $g->final_score !== null ? round((float) $g->final_score, 2) : null,
                 'grade_letter' => $g->grade_letter ?? 'N/A',
             ];
         });
