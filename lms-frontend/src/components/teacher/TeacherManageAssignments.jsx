@@ -408,18 +408,21 @@ const isStudentEnrolledInCourse = (student, courseId, courseMap) => {
 
     const mappedIds = courseMap?.[cid];
     if (Array.isArray(mappedIds) && mappedIds.length > 0) {
-        const candidateStudentIds = [
-            student.id,
-            student.user_id,
-            student.student_id,
-            student.student?.id,
-            student.student?.user_id,
-            student.student_profile?.id,
-            student.student_profile?.user_id,
-            student.user?.id,
-        ]
-            .filter((v) => v !== undefined && v !== null && v !== "")
-            .map((v) => String(v));
+        const primaryStudentId =
+            student.user_id ??
+            student.student?.user_id ??
+            student.student_profile?.user_id ??
+            student.user?.id ??
+            student.student_id ??
+            student.id;
+
+        if (
+            primaryStudentId === undefined ||
+            primaryStudentId === null ||
+            primaryStudentId === ""
+        ) {
+            return false;
+        }
 
         const mappedStrSet = new Set(
             mappedIds.map((item) =>
@@ -429,7 +432,7 @@ const isStudentEnrolledInCourse = (student, courseId, courseMap) => {
             ),
         );
 
-        return candidateStudentIds.some((sid) => mappedStrSet.has(sid));
+        return mappedStrSet.has(String(primaryStudentId));
     }
 
     return false;
@@ -1098,6 +1101,12 @@ export default function TeacherManageAssignments() {
                 }
             }
 
+            const backendPrimaryYear =
+                course.primary_year != null &&
+                ["1", "2", "3", "4"].includes(String(course.primary_year))
+                    ? String(course.primary_year)
+                    : null;
+
             const backendYears = Array.isArray(course.enrolled_years)
                 ? course.enrolled_years
                       .map((y) => String(y))
@@ -1105,26 +1114,19 @@ export default function TeacherManageAssignments() {
                 : [];
 
             const enrolledYears =
-                Object.keys(yearFreq).length > 0
-                    ? Object.keys(yearFreq).sort()
-                    : Array.from(new Set(backendYears)).sort();
+                backendYears.length > 0
+                    ? Array.from(new Set(backendYears)).sort()
+                    : Object.keys(yearFreq).sort();
 
-            // ✅ ទី១៖ ដាក់អាទិភាពលើឆ្នាំសិក្សារបស់សិស្សដែលបានចុះឈ្មោះរៀនពិតប្រាកដមុនគេ
-            let primaryYear = null;
-            if (Object.keys(yearFreq).length > 0) {
-                primaryYear = enrolledYears.reduce((a, b) =>
+            // ✅ ទី១៖ ផ្ដល់អាទិភាពលើ primary_year ពិតពី Backend (ឆែក Foreign Key ត្រឹមត្រូវ)
+            let primaryYear = backendPrimaryYear;
+            if (!primaryYear && Object.keys(yearFreq).length > 0) {
+                primaryYear = Object.keys(yearFreq).reduce((a, b) =>
                     (yearFreq[a] || 0) >= (yearFreq[b] || 0) ? a : b,
                 );
-            } else if (
-                course.primary_year &&
-                ["1", "2", "3", "4"].includes(String(course.primary_year))
-            ) {
-                primaryYear = String(course.primary_year);
-            } else if (enrolledYears.length > 0) {
-                primaryYear = enrolledYears[0];
             }
 
-            // ✅ ទី២៖ បើមិនទាន់មានសិស្សចុះឈ្មោះទេ ទើបឆែកលេខឆ្នាំពីឈ្មោះ ឬកូដមុខវិជ្ជា (មិនបង្ខំដាក់ឆ្នាំទី១)
+            // ✅ ទី២៖ បើមិនទាន់មានសិស្សចុះឈ្មោះទេ ទើបឆែកលេខឆ្នាំពីឈ្មោះ ឬកូដមុខវិជ្ជា
             if (!primaryYear) {
                 primaryYear = detectStudentYearNum({
                     batch_year: `${course.year || ""} ${course.course_code || ""} ${course.course_name || ""}`,
@@ -1188,15 +1190,9 @@ export default function TeacherManageAssignments() {
         (yearKey) => {
             if (!yearKey || yearKey === "all") return enrichedCourses;
             const targetYear = String(yearKey);
-            return enrichedCourses.filter((course) => {
-                if (
-                    Array.isArray(course.enrolledYears) &&
-                    course.enrolledYears.length > 0
-                ) {
-                    return course.enrolledYears.includes(targetYear);
-                }
-                return course.primaryYear === targetYear;
-            });
+            return enrichedCourses.filter(
+                (course) => course.primaryYear === targetYear,
+            );
         },
         [enrichedCourses],
     );
@@ -1253,7 +1249,7 @@ export default function TeacherManageAssignments() {
         getCoursesForYearKey,
     ]);
 
-    const assignmentYearCounts = useMemo(() => {
+   const assignmentYearCounts = useMemo(() => {
         const counts = { all: 0, 1: 0, 2: 0, 3: 0, 4: 0 };
         if (!Array.isArray(assignments)) return counts;
 
@@ -1262,24 +1258,17 @@ export default function TeacherManageAssignments() {
             const matchedCourse = enrichedCourses.find(
                 (c) => String(c.id) === String(asg.course_id),
             );
-            const yearsToCount =
-                Array.isArray(matchedCourse?.enrolledYears) &&
-                matchedCourse.enrolledYears.length > 0
-                    ? matchedCourse.enrolledYears
-                    : matchedCourse?.primaryYear
-                      ? [String(matchedCourse.primaryYear)]
-                      : (() => {
-                            const fallbackY = detectStudentYearNum({
-                                batch_year: `${asg.course?.year || ""} ${asg.course?.course_code || ""} ${
-                                    asg.course?.course_name || ""
-                                }`,
-                            });
-                            return fallbackY ? [fallbackY] : [];
-                        })();
+            const courseYear =
+                matchedCourse?.primaryYear ||
+                detectStudentYearNum({
+                    batch_year: `${asg.course?.year || ""} ${asg.course?.course_code || ""} ${
+                        asg.course?.course_name || ""
+                    }`,
+                });
 
-            yearsToCount.forEach((y) => {
-                if (counts[y] !== undefined) counts[y] += 1;
-            });
+            if (courseYear && counts[String(courseYear)] !== undefined) {
+                counts[String(courseYear)] += 1;
+            }
         });
         return counts;
     }, [assignments, enrichedCourses]);
@@ -1300,23 +1289,16 @@ export default function TeacherManageAssignments() {
                 (c) => String(c.id) === String(assignment.course_id),
             );
 
-            if (selectedYear !== "all") {
-                const courseYears =
-                    Array.isArray(matchedCourse?.enrolledYears) &&
-                    matchedCourse.enrolledYears.length > 0
-                        ? matchedCourse.enrolledYears
-                        : matchedCourse?.primaryYear
-                          ? [String(matchedCourse.primaryYear)]
-                          : (() => {
-                                const fallbackY = detectStudentYearNum({
-                                    batch_year: `${assignment.course?.year || ""} ${
-                                        assignment.course?.course_code || ""
-                                    } ${assignment.course?.course_name || ""}`,
-                                });
-                                return fallbackY ? [fallbackY] : [];
-                            })();
+           if (selectedYear !== "all") {
+                const courseYear =
+                    matchedCourse?.primaryYear ||
+                    detectStudentYearNum({
+                        batch_year: `${assignment.course?.year || ""} ${
+                            assignment.course?.course_code || ""
+                        } ${assignment.course?.course_name || ""}`,
+                    });
 
-                if (!courseYears.includes(String(selectedYear))) return false;
+                if (String(courseYear) !== String(selectedYear)) return false;
             }
 
             if (
