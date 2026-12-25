@@ -94,17 +94,19 @@ const safeWriteListStorageMulti = (keys, list, saveToAvatarMap = false) => {
         ) {
           copy.profile_image = null;
         }
-        if (copy.user && typeof copy.user === 'object') {
-          const uCopy = { ...copy.user };
-          if (
-            typeof uCopy.profile_image === 'string' &&
-            uCopy.profile_image.startsWith('data:') &&
-            uCopy.profile_image.length > 15000
-          ) {
-            uCopy.profile_image = null;
+       ['user', 'teacher', 'student'].forEach((nestedKey) => {
+          if (copy[nestedKey] && typeof copy[nestedKey] === 'object') {
+            const nCopy = { ...copy[nestedKey] };
+            if (
+              typeof nCopy.profile_image === 'string' &&
+              nCopy.profile_image.startsWith('data:') &&
+              nCopy.profile_image.length > 15000
+            ) {
+              nCopy.profile_image = null;
+            }
+            copy[nestedKey] = nCopy;
           }
-          copy.user = uCopy;
-        }
+        });
         return copy;
       });
 
@@ -309,7 +311,9 @@ const AdminDashboard = () => {
       return trimmed;
     }
     const baseUrl = (
-      import.meta.env.VITE_API_URL || 'http://localhost:8000'
+      import.meta.env.VITE_API_URL ||
+  api.defaults?.baseURL ||
+  'http://localhost:8000/api'
     ).replace(/\/api\/?$/, '');
     const cleanPath = trimmed.replace(/^\/?storage\//, '').replace(/^\/+/, '');
     return `${baseUrl}/storage/${cleanPath}`;
@@ -419,93 +423,138 @@ const AdminDashboard = () => {
   // ============================================================================
   // 📌 ផ្នែកទី២៖ ទាញយកទិន្នន័យដោយឯករាជ្យមិនរង់ចាំគ្នា (Non-Blocking 30s Cache TTL)
   // ============================================================================
-  const fetchDashboardData = useCallback(() => {
-    const cachedSt = readStorageJson(getStatsCacheKey(currentAdminId), null);
-    const cachedUs = readStorageJson(getUsersCacheKey(currentAdminId), null);
+  const fetchDashboardData = useCallback(
+    (forceRefresh = false) => {
+      if (!forceRefresh) {
+        const cachedSt =
+          ADMIN_DASH_MEM_CACHE.stats ||
+          readStorageJson(getStatsCacheKey(currentAdminId), null);
+        const cachedUs =
+          ADMIN_DASH_MEM_CACHE.recentUsers ||
+          readStorageJson(getUsersCacheKey(currentAdminId), null);
 
-    if (cachedSt && Object.keys(cachedSt).length > 0) {
-      setStats(cachedSt);
-      ADMIN_DASH_MEM_CACHE.stats = cachedSt;
-    }
-    if (Array.isArray(cachedUs)) {
-      const hydratedUsers = cachedUs.map((uItem) => {
-        const memImg = ADMIN_DASH_MEM_CACHE.avatarMap[uItem.id];
-        if (memImg && !uItem.profile_image) {
-          return { ...uItem, profile_image: memImg };
+        if (cachedSt && Object.keys(cachedSt).length > 0) {
+          setStats(cachedSt);
+          ADMIN_DASH_MEM_CACHE.stats = cachedSt;
         }
-        return uItem;
+        if (Array.isArray(cachedUs)) {
+          const hydratedUsers = cachedUs.map((uItem) => {
+            const memImg = ADMIN_DASH_MEM_CACHE.avatarMap[uItem.id];
+            if (memImg && !uItem.profile_image) {
+              return { ...uItem, profile_image: memImg };
+            }
+            return uItem;
+          });
+          setRecentUsers(hydratedUsers);
+          ADMIN_DASH_MEM_CACHE.recentUsers = hydratedUsers;
+        }
+      }
+
+      const now = Date.now();
+      if (
+        !forceRefresh &&
+        ADMIN_DASH_MEM_CACHE.uid === currentAdminId &&
+        ADMIN_DASH_MEM_CACHE.stats &&
+        Object.keys(ADMIN_DASH_MEM_CACHE.stats).length > 0 &&
+        Array.isArray(ADMIN_DASH_MEM_CACHE.recentUsers) &&
+        now - ADMIN_DASH_MEM_CACHE.lastSyncedAt < 10000
+      ) {
+        prefetchAllAdminPagesData(currentAdminId);
+        return;
+      }
+
+      if (abortControllerRef.current) {
+        abortControllerRef.current.abort();
+      }
+      const controller = new AbortController();
+      abortControllerRef.current = controller;
+
+      Promise.allSettled([
+        api
+          .get('/admin/stats', { signal: controller.signal })
+          .then((res) => {
+            if (controller.signal.aborted || res.data?.error_debug) return;
+            const newStats = res.data?.data || res.data || {};
+            ADMIN_DASH_MEM_CACHE.uid = currentAdminId;
+            ADMIN_DASH_MEM_CACHE.lastSyncedAt = Date.now();
+
+            if (
+              JSON.stringify(ADMIN_DASH_MEM_CACHE.stats) !==
+              JSON.stringify(newStats)
+            ) {
+              setStats(newStats);
+              ADMIN_DASH_MEM_CACHE.stats = newStats;
+              safeWriteObjectStorageMulti(
+                [getStatsCacheKey(currentAdminId), CACHE_KEY_SHARED_STATS],
+                newStats
+              );
+            }
+          })
+          .catch((err) => {
+            if (err.name === 'CanceledError' || err.code === 'ERR_CANCELED') return;
+            console.error('Stats API error:', err);
+          }),
+
+        api
+          .get('/admin/users?per_page=5', { signal: controller.signal })
+          .then((res) => {
+            if (controller.signal.aborted || res.data?.error_debug) return;
+            const rawUsers = res.data?.data ?? res.data ?? [];
+            const fetchedUsers = Array.isArray(rawUsers)
+              ? rawUsers
+              : Array.isArray(rawUsers?.data)
+              ? rawUsers.data
+              : [];
+
+            if (
+              JSON.stringify(ADMIN_DASH_MEM_CACHE.recentUsers) !==
+              JSON.stringify(fetchedUsers)
+            ) {
+              setRecentUsers(fetchedUsers);
+              ADMIN_DASH_MEM_CACHE.recentUsers = fetchedUsers;
+              safeWriteListStorageMulti(
+                [getUsersCacheKey(currentAdminId), CACHE_KEY_SHARED_USERS],
+                fetchedUsers,
+                true
+              );
+            }
+          })
+          .catch((err) => {
+            if (err.name === 'CanceledError' || err.code === 'ERR_CANCELED') return;
+            console.error('Users API error:', err);
+          }),
+      ]).finally(() => {
+        prefetchAllAdminPagesData(currentAdminId);
       });
-      setRecentUsers(hydratedUsers);
-      ADMIN_DASH_MEM_CACHE.recentUsers = hydratedUsers;
-    }
-
-    const now = Date.now();
-    if (
-      ADMIN_DASH_MEM_CACHE.uid === currentAdminId &&
-      ADMIN_DASH_MEM_CACHE.stats &&
-      Object.keys(ADMIN_DASH_MEM_CACHE.stats).length > 0 &&
-      Array.isArray(ADMIN_DASH_MEM_CACHE.recentUsers) &&
-      now - ADMIN_DASH_MEM_CACHE.lastSyncedAt < 30000
-    ) {
-      prefetchAllAdminPagesData(currentAdminId);
-      return;
-    }
-
-    if (abortControllerRef.current) {
-      abortControllerRef.current.abort();
-    }
-    const controller = new AbortController();
-    abortControllerRef.current = controller;
-
-    Promise.allSettled([
-      api
-        .get('/admin/stats', { signal: controller.signal })
-        .then((res) => {
-          const newStats = res.data?.data || res.data || {};
-          setStats(newStats);
-          ADMIN_DASH_MEM_CACHE.uid = currentAdminId;
-          ADMIN_DASH_MEM_CACHE.stats = newStats;
-          ADMIN_DASH_MEM_CACHE.lastSyncedAt = Date.now();
-          safeWriteObjectStorageMulti(
-            [getStatsCacheKey(currentAdminId), CACHE_KEY_SHARED_STATS],
-            newStats
-          );
-        })
-        .catch((err) => {
-          if (err.name === 'CanceledError' || err.code === 'ERR_CANCELED') return;
-          console.error('Stats API error:', err);
-        }),
-
-      api
-        .get('/admin/users?per_page=5', { signal: controller.signal })
-        .then((res) => {
-          const rawUsers = res.data?.data ?? res.data ?? [];
-          const fetchedUsers = Array.isArray(rawUsers)
-            ? rawUsers
-            : Array.isArray(rawUsers?.data)
-            ? rawUsers.data
-            : [];
-          setRecentUsers(fetchedUsers);
-          ADMIN_DASH_MEM_CACHE.recentUsers = fetchedUsers;
-          safeWriteListStorageMulti(
-            [getUsersCacheKey(currentAdminId), CACHE_KEY_SHARED_USERS],
-            fetchedUsers,
-            true
-          );
-        })
-        .catch((err) => {
-          if (err.name === 'CanceledError' || err.code === 'ERR_CANCELED') return;
-          console.error('Users API error:', err);
-        }),
-    ]).finally(() => {
-      // ✅ ទាញទិន្នន័យទំព័រផ្សេងៗតាមក្រោយបន្ទាប់ពី Dashboard រួចរាល់ ដើម្បីកុំឱ្យស្ទះ Server
-      prefetchAllAdminPagesData(currentAdminId);
-    });
-  }, [currentAdminId]);
+    },
+    [currentAdminId]
+  );
 
   useEffect(() => {
-    fetchDashboardData();
+    fetchDashboardData(false);
+
+    const handleVisibilityOrFocus = () => {
+      if (
+        document.visibilityState === 'visible' &&
+        Date.now() - ADMIN_DASH_MEM_CACHE.lastSyncedAt > 5000
+      ) {
+        fetchDashboardData(true);
+      }
+    };
+
+    const syncInterval = setInterval(() => {
+      if (document.visibilityState === 'visible') {
+        fetchDashboardData(true);
+      }
+    }, 60000);
+
+    window.addEventListener('focus', handleVisibilityOrFocus);
+    document.addEventListener('visibilitychange', handleVisibilityOrFocus);
+
     return () => {
+      clearInterval(syncInterval);
+      window.removeEventListener('focus', handleVisibilityOrFocus);
+      document.removeEventListener('visibilitychange', handleVisibilityOrFocus);
       if (abortControllerRef.current) {
         abortControllerRef.current.abort();
       }
@@ -898,7 +947,7 @@ const AdminDashboard = () => {
             <table className="w-full min-w-[560px] text-left border-collapse">
               <thead>
                 <tr className="admin-table-head bg-gray-50/70 border-b border-gray-100 text-[11px] sm:text-xs text-gray-500 font-bold uppercase tracking-wider">
-                  <th className="px-6 py-4 whitespace-nowrap sticky left-0 bg-inherit z-10">
+                  <th className="px-6 py-4 whitespace-nowrap">
                     {t('ឈ្មោះ', 'Name')}
                   </th>
                   <th className="px-6 py-4 whitespace-nowrap">
@@ -933,7 +982,7 @@ const AdminDashboard = () => {
                       ADMIN_DASH_MEM_CACHE.avatarMap[u.id];
                     const avatarUrl = resolveImageUrl(rawAvatar);
                     const hasAvatar = Boolean(
-                      avatarUrl && !failedAvatars[u.id]
+                      avatarUrl && failedAvatars[u.id] !== avatarUrl
                     );
                     const initials =
                       (
@@ -948,7 +997,7 @@ const AdminDashboard = () => {
                         key={u.id}
                         className="admin-table-row hover:bg-blue-50/30 transition-colors"
                       >
-                        <td className="admin-text-primary px-6 py-4 font-extrabold text-gray-800 whitespace-nowrap sticky left-0 bg-inherit z-10">
+                        <td className="admin-text-primary px-6 py-4 font-extrabold text-gray-800 whitespace-nowrap">
                           <div className="flex items-center gap-3">
                             <div className="admin-user-avatar h-10 w-10 rounded-full bg-emerald-100 text-emerald-800 font-bold flex items-center justify-center text-xs sm:text-sm shrink-0 border border-emerald-200 shadow-sm overflow-hidden">
                               {hasAvatar ? (
@@ -961,7 +1010,7 @@ const AdminDashboard = () => {
                                   onError={() =>
                                     setFailedAvatars((prev) => ({
                                       ...prev,
-                                      [u.id]: true,
+                                      [u.id]: avatarUrl,
                                     }))
                                   }
                                 />
@@ -1026,7 +1075,7 @@ const AdminDashboard = () => {
                   u.student?.profile_image ||
                   ADMIN_DASH_MEM_CACHE.avatarMap[u.id];
                 const avatarUrl = resolveImageUrl(rawAvatar);
-                const hasAvatar = Boolean(avatarUrl && !failedAvatars[u.id]);
+                const hasAvatar = Boolean(avatarUrl && failedAvatars[u.id] !== avatarUrl);
                 const initials =
                   (
                     (u.first_name?.[0] || u.name?.[0] || '') +
@@ -1052,7 +1101,7 @@ const AdminDashboard = () => {
                             onError={() =>
                               setFailedAvatars((prev) => ({
                                 ...prev,
-                                [u.id]: true,
+                                [u.id]: avatarUrl,
                               }))
                             }
                           />

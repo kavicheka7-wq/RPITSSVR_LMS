@@ -126,6 +126,7 @@ class AdminController extends Controller
                 $q->where('first_name', 'like', "%{$search}%")
                   ->orWhere('last_name', 'like', "%{$search}%")
                   ->orWhere(DB::raw("CONCAT(first_name, ' ', last_name)"), 'like', "%{$search}%")
+                  ->orWhere(DB::raw("CONCAT(last_name, ' ', first_name)"), 'like', "%{$search}%")
                   ->orWhere('email', 'like', "%{$search}%")
                   ->orWhere('phone', 'like', "%{$search}%");
             });
@@ -134,12 +135,35 @@ class AdminController extends Controller
         $perPage = max(1, min(200, (int) ($request->per_page ?? 15)));
         $users = $query->orderBy('id', 'desc')->paginate($perPage);
 
-        $users->getCollection()->transform(function ($u) {
-            if (!empty($u->profile_image)) {
-                $u->profile_image = $this->compressAvatarIfHeavy($u->profile_image, (int) $u->id);
-            }
-            return $u;
-        });
+       $missingImgIds = $users->getCollection()
+        ->filter(fn ($u) => empty($u->profile_image))
+        ->pluck('id')
+        ->all();
+
+    $fallbackAvatars = [];
+    if (!empty($missingImgIds)) {
+        $teacherImgs = Teacher::whereIn('user_id', $missingImgIds)
+            ->whereNotNull('profile_image')
+            ->where('profile_image', '!=', '')
+            ->pluck('profile_image', 'user_id');
+
+        $studentImgs = Student::whereIn('user_id', $missingImgIds)
+            ->whereNotNull('profile_image')
+            ->where('profile_image', '!=', '')
+            ->pluck('profile_image', 'user_id');
+
+        foreach ($missingImgIds as $uid) {
+            $fallbackAvatars[$uid] = $teacherImgs[$uid] ?? $studentImgs[$uid] ?? null;
+        }
+    }
+
+    $users->getCollection()->transform(function ($u) use ($fallbackAvatars) {
+        $rawImg = !empty($u->profile_image) ? $u->profile_image : ($fallbackAvatars[$u->id] ?? null);
+        if (!empty($rawImg)) {
+            $u->profile_image = $this->compressAvatarIfHeavy($rawImg, (int) $u->id);
+        }
+        return $u;
+    });
 
         return response()->json($users);
     }
@@ -206,28 +230,28 @@ class AdminController extends Controller
             unset($validated['password']);
         }
 
-        $user->update($validated);
+       DB::transaction(function () use ($user, $validated) {
+            $user->update($validated);
+
+            $profileUpdates = array_filter([
+                'first_name' => $validated['first_name'] ?? null,
+                'last_name' => $validated['last_name'] ?? null,
+                'email' => $validated['email'] ?? null,
+                'phone' => $validated['phone'] ?? null,
+                'gender' => $validated['gender'] ?? null,
+            ], fn ($v) => !is_null($v));
+
+            if (!empty($profileUpdates)) {
+                if ($user->teacher) {
+                    $user->teacher->update($profileUpdates);
+                }
+                if ($user->student) {
+                    $user->student->update($profileUpdates);
+                }
+            }
+        });
+
         $user->load('role:id,role_name');
-
-        if ($user->teacher) {
-            $user->teacher->update(array_filter([
-                'first_name' => $validated['first_name'] ?? null,
-                'last_name' => $validated['last_name'] ?? null,
-                'email' => $validated['email'] ?? null,
-                'phone' => $validated['phone'] ?? null,
-                'gender' => $validated['gender'] ?? null,
-            ], fn ($v) => !is_null($v)));
-        }
-
-        if ($user->student) {
-            $user->student->update(array_filter([
-                'first_name' => $validated['first_name'] ?? null,
-                'last_name' => $validated['last_name'] ?? null,
-                'email' => $validated['email'] ?? null,
-                'phone' => $validated['phone'] ?? null,
-                'gender' => $validated['gender'] ?? null,
-            ], fn ($v) => !is_null($v)));
-        }
 
         Cache::forget('admin_dashboard_stats');
         Cache::forget('admin_overview_report');
@@ -302,6 +326,30 @@ class AdminController extends Controller
                 $totalTeachers = User::where('role_id', $teacherRoleId)->count();
             }
 
+           $baseMonth = now()->startOfMonth();
+            $sixMonthsAgo = $baseMonth->copy()->subMonths(5);
+
+            $usersByMonth = User::selectRaw("DATE_FORMAT(created_at, '%Y-%m') as ym, COUNT(*) as cnt")
+                ->where('created_at', '>=', $sixMonthsAgo)
+                ->groupBy('ym')
+                ->pluck('cnt', 'ym');
+
+            $coursesByMonth = Course::selectRaw("DATE_FORMAT(created_at, '%Y-%m') as ym, COUNT(*) as cnt")
+                ->where('created_at', '>=', $sixMonthsAgo)
+                ->groupBy('ym')
+                ->pluck('cnt', 'ym');
+
+            $chartData = [];
+            for ($i = 5; $i >= 0; $i--) {
+                $monthDate = $baseMonth->copy()->subMonths($i);
+                $ym = $monthDate->format('Y-m');
+                $chartData[] = [
+                    'month' => $ym,
+                    'users' => (int) ($usersByMonth[$ym] ?? 0),
+                    'courses' => (int) ($coursesByMonth[$ym] ?? 0),
+                ];
+            }
+
             return [
                 'total_users' => User::count(),
                 'total_students' => $totalStudents,
@@ -310,6 +358,7 @@ class AdminController extends Controller
                 'total_courses' => Course::count(),
                 'total_departments' => Department::count(),
                 'total_enrollments' => Enrollment::count(),
+                'chart_data' => $chartData,
             ];
         });
 
