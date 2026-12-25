@@ -282,18 +282,17 @@ const isStudentEnrolledInCourse = (student, courseId, courseMap) => {
 
   const mappedIds = courseMap?.[cid];
   if (Array.isArray(mappedIds) && mappedIds.length > 0) {
-    const candidateStudentIds = [
-      student.id,
-      student.user_id,
-      student.student_id,
-      student.student?.id,
-      student.student?.user_id,
-      student.student_profile?.id,
-      student.student_profile?.user_id,
-      student.user?.id,
-    ]
-      .filter((v) => v !== undefined && v !== null && v !== '')
-      .map((v) => String(v));
+    const primaryStudentId =
+      student.user_id ??
+      student.student?.user_id ??
+      student.student_profile?.user_id ??
+      student.user?.id ??
+      student.student_id ??
+      student.id;
+
+    if (primaryStudentId === undefined || primaryStudentId === null || primaryStudentId === '') {
+      return false;
+    }
 
     const mappedStrSet = new Set(
       mappedIds.map((item) =>
@@ -303,7 +302,7 @@ const isStudentEnrolledInCourse = (student, courseId, courseMap) => {
       )
     );
 
-    return candidateStudentIds.some((sid) => mappedStrSet.has(sid));
+    return mappedStrSet.has(String(primaryStudentId));
   }
 
   return false;
@@ -876,15 +875,9 @@ export default function ManageLessons() {
       if (!yearKey || yearKey === 'all') return enrichedCourses;
       const targetYear = String(yearKey);
 
-      return enrichedCourses.filter((course) => {
-        if (
-          Array.isArray(course.enrolledYears) &&
-          course.enrolledYears.length > 0
-        ) {
-          return course.enrolledYears.includes(targetYear);
-        }
-        return course.primaryYear === targetYear;
-      });
+      return enrichedCourses.filter(
+        (course) => course.primaryYear === targetYear
+      );
     },
     [enrichedCourses]
   );
@@ -945,18 +938,15 @@ export default function ManageLessons() {
       const matchedCourse = enrichedCourses.find(
         (c) => String(c.id) === String(lsn.course_id)
       );
-      const yearsToCount =
-        Array.isArray(matchedCourse?.enrolledYears) &&
-        matchedCourse.enrolledYears.length > 0
-          ? matchedCourse.enrolledYears
-          : matchedCourse?.primaryYear
-          ? [String(matchedCourse.primaryYear)]
-          : (() => {
-              const fallbackY = detectStudentYearNum({
-                batch_year: `${lsn.course?.year || ''} ${lsn.course?.course_code || ''} ${lsn.course?.course_name || ''}`,
-              });
-              return fallbackY ? [fallbackY] : [];
-            })();
+      const courseYear =
+    matchedCourse?.primaryYear ||
+    detectStudentYearNum({
+      batch_year: `${lsn.course?.year || ''} ${lsn.course?.course_code || ''} ${lsn.course?.course_name || ''}`,
+    });
+
+  if (courseYear && counts[String(courseYear)] !== undefined) {
+    counts[String(courseYear)] += 1;
+  }
 
       yearsToCount.forEach((y) => {
         if (counts[y] !== undefined) {
@@ -1948,23 +1938,16 @@ export default function ManageLessons() {
 
        // ១. ច្រោះតាមកាតឆ្នាំសិក្សា (ឆ្នាំទី១ ដល់ ឆ្នាំទី៤) ឱ្យចំឆ្នាំពិតរបស់មុខវិជ្ជា
         if (selectedYear !== 'all') {
-          const courseYears =
-            Array.isArray(matchedCourse?.enrolledYears) &&
-            matchedCourse.enrolledYears.length > 0
-              ? matchedCourse.enrolledYears
-              : matchedCourse?.primaryYear
-              ? [String(matchedCourse.primaryYear)]
-              : (() => {
-                  const fallbackY = detectStudentYearNum({
-                    batch_year: `${lesson.course?.year || ''} ${lesson.course?.course_code || ''} ${lesson.course?.course_name || ''}`,
-                  });
-                  return fallbackY ? [fallbackY] : [];
-                })();
+      const courseYear =
+        matchedCourse?.primaryYear ||
+        detectStudentYearNum({
+          batch_year: `${lesson.course?.year || ''} ${lesson.course?.course_code || ''} ${lesson.course?.course_name || ''}`,
+        });
 
-          if (!courseYears.includes(String(selectedYear))) {
-            return false;
-          }
-        }
+      if (String(courseYear) !== String(selectedYear)) {
+        return false;
+      }
+    }
 
         // ២. ច្រោះតាមមុខវិជ្ជា
         if (
