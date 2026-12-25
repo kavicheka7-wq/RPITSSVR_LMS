@@ -46,21 +46,23 @@ Route::post('/forgot-password/verify-otp', [AuthController::class, 'verifyPasswo
 Route::post('/forgot-password/reset', [AuthController::class, 'resetPasswordWithOtp']);
 Route::post('/check-telegram-link', [AuthController::class, 'checkTelegramLink']);
 
-// ✅ Check file existence route (Secured against Path Traversal '../' + Cached Schema Checks + Railway DB Base64 fallback)
+// ✅ Check file existence route (Secured + Cached Schema + Fast PK Lookup + assignments/submissions/lessons fallback)
 Route::get('/check-file-exists', function (Request $request) {
-    $path = trim((string) $request->query('path', ''));
+    $rawPath = trim((string) $request->query('path', ''));
+    $decodedPath = urldecode($rawPath);
     $fileId = $request->query('id');
+    $assignmentId = $request->query('assignment_id');
+    $submissionId = $request->query('submission_id');
 
-    if ((!$path && !$fileId) || str_contains($path, '..')) {
+    if ((!$decodedPath && !$fileId && !$assignmentId && !$submissionId) || str_contains($decodedPath, '..')) {
         return response()->json(['exists' => false, 'message' => 'Invalid path parameter']);
     }
 
-    if (str_starts_with($path, 'data:')) {
+    if (str_starts_with($decodedPath, 'data:')) {
         return response()->json(['exists' => true]);
     }
 
-    $cleanPath = preg_replace('/^(\/?storage\/|\/?public\/)+/', '', urldecode($path));
-    $cleanPath = ltrim($cleanPath, '/\\');
+    $cleanPath = ltrim(preg_replace('/^(\/?storage\/|\/?public\/)+/', '', $decodedPath), '/\\');
     $fileNameOnly = $cleanPath ? basename($cleanPath) : '';
 
     $exists = ($cleanPath && (
@@ -69,71 +71,80 @@ Route::get('/check-file-exists', function (Request $request) {
         file_exists(public_path('storage/' . $cleanPath))
     ));
 
-    $schemaMeta = Cache::remember('lms_file_tables_schema_v1', 86400, function () {
+    if ($exists) {
+        return response()->json(['exists' => true]);
+    }
+
+    $schemaMeta = Cache::remember('lms_file_tables_schema_v2', 86400, function () {
+        $hasLesson = Schema::hasTable('lesson_files');
+        $hasSub = Schema::hasTable('assignment_submissions');
+        $hasAsg = Schema::hasTable('assignments');
         return [
-            'lesson_files' => Schema::hasTable('lesson_files'),
-            'lesson_files_data' => Schema::hasTable('lesson_files') && Schema::hasColumn('lesson_files', 'file_data'),
-            'assignment_submissions' => Schema::hasTable('assignment_submissions'),
-            'assignment_submissions_data' => Schema::hasTable('assignment_submissions') && Schema::hasColumn('assignment_submissions', 'file_data'),
+            'lesson_files' => $hasLesson,
+            'lesson_files_data' => $hasLesson && Schema::hasColumn('lesson_files', 'file_data'),
+            'assignment_submissions' => $hasSub,
+            'assignment_submissions_data' => $hasSub && Schema::hasColumn('assignment_submissions', 'file_data'),
+            'assignments' => $hasAsg,
+            'assignments_data' => $hasAsg && Schema::hasColumn('assignments', 'file_data'),
+            'assignments_orig_name' => $hasAsg && Schema::hasColumn('assignments', 'original_filename'),
+            'submissions_orig_name' => $hasSub && Schema::hasColumn('assignment_submissions', 'original_filename'),
         ];
     });
 
-    if (!$exists && $schemaMeta['lesson_files_data']) {
-        $exists = DB::table('lesson_files')
-            ->where(function ($q) use ($cleanPath, $fileNameOnly, $fileId) {
-                if ($fileId) {
-                    $q->where('id', $fileId);
-                }
-                if ($cleanPath) {
-                    $q->orWhere('file_path', $cleanPath)
-                      ->orWhere('file_path', 'storage/' . $cleanPath)
-                      ->orWhere('file_path', '/storage/' . $cleanPath);
-                    if (strlen($fileNameOnly) >= 3) {
-                        $q->orWhere('file_path', 'like', '%' . $fileNameOnly);
-                    }
-                }
-            })
-            ->whereNotNull('file_data')
-            ->exists();
+    if ($assignmentId && $schemaMeta['assignments_data']) {
+        $exists = DB::table('assignments')->where('id', $assignmentId)->whereNotNull('file_data')->exists();
+    } elseif ($submissionId && $schemaMeta['assignment_submissions_data']) {
+        $exists = DB::table('assignment_submissions')->where('id', $submissionId)->whereNotNull('file_data')->exists();
+    } elseif ($fileId && $schemaMeta['lesson_files_data']) {
+        $exists = DB::table('lesson_files')->where('id', $fileId)->whereNotNull('file_data')->exists();
     }
 
-    if (!$exists && $schemaMeta['assignment_submissions_data']) {
-        $exists = DB::table('assignment_submissions')
-            ->where(function ($q) use ($cleanPath, $fileNameOnly, $fileId) {
-                if ($fileId) {
-                    $q->where('id', $fileId);
-                }
-                if ($cleanPath) {
-                    $q->orWhere('file_path', $cleanPath)
+    if (!$exists && $cleanPath) {
+        $checkTableByPath = function (string $table) use ($cleanPath, $fileNameOnly) {
+            return DB::table($table)
+                ->where(function ($q) use ($cleanPath, $fileNameOnly) {
+                    $q->where('file_path', $cleanPath)
                       ->orWhere('file_path', 'storage/' . $cleanPath)
                       ->orWhere('file_path', '/storage/' . $cleanPath);
                     if (strlen($fileNameOnly) >= 3) {
                         $q->orWhere('file_path', 'like', '%' . $fileNameOnly);
                     }
-                }
-            })
-            ->whereNotNull('file_data')
-            ->exists();
+                })
+                ->whereNotNull('file_data')
+                ->exists();
+        };
+
+        if ($schemaMeta['assignments_data']) {
+            $exists = $checkTableByPath('assignments');
+        }
+        if (!$exists && $schemaMeta['assignment_submissions_data']) {
+            $exists = $checkTableByPath('assignment_submissions');
+        }
+        if (!$exists && $schemaMeta['lesson_files_data']) {
+            $exists = $checkTableByPath('lesson_files');
+        }
     }
 
     return response()->json(['exists' => (bool) $exists]);
 });
 
-// ✅ Download file route (Secured against Path Traversal '../' + Cached Schema Checks + Railway DB Base64 fallback)
+// ✅ Download / Preview file route (Secured + Browser Cache + Fast PK Lookup + assignments/submissions/lessons fallback)
 Route::get('/download-file', function (Request $request) {
-    $path = trim((string) $request->query('path', ''));
+    $rawPath = trim((string) $request->query('path', ''));
+    $decodedPath = urldecode($rawPath);
     $fileId = $request->query('id');
+    $assignmentId = $request->query('assignment_id');
+    $submissionId = $request->query('submission_id');
 
-    if ((!$path && !$fileId) || str_contains($path, '..')) {
+    if ((!$decodedPath && !$fileId && !$assignmentId && !$submissionId) || str_contains($decodedPath, '..')) {
         return response()->json(['message' => 'Invalid path parameter'], 400);
     }
 
     $origin = $request->headers->get('Origin') ?: '*';
-
-    $cleanPath = preg_replace('/^(\/?storage\/|\/?public\/)+/', '', urldecode($path));
-    $cleanPath = ltrim($cleanPath, '/\\');
+    $cleanPath = ltrim(preg_replace('/^(\/?storage\/|\/?public\/)+/', '', $decodedPath), '/\\');
     $fileNameOnly = $cleanPath ? basename($cleanPath) : '';
 
+    // ១. ពិនិត្យលើ Disk មុនគេ (លឿនបំផុត)
     $fullPath = null;
     if ($cleanPath) {
         if (Storage::disk('public')->exists($cleanPath)) {
@@ -147,19 +158,31 @@ Route::get('/download-file', function (Request $request) {
 
     if ($fullPath && file_exists($fullPath)) {
         $filename = basename($fullPath);
-        return response()->download($fullPath, $filename, [
+        $headers = [
             'Access-Control-Allow-Origin' => $origin,
             'Access-Control-Expose-Headers' => 'Content-Disposition',
-        ]);
+            'Cache-Control' => 'private, max-age=86400',
+        ];
+        if ($request->boolean('inline')) {
+            return response()->file($fullPath, $headers);
+        }
+        return response()->download($fullPath, $filename, $headers);
     }
 
-    // ✅ Fallback សម្រាប់ Railway៖ ទាញយកពីជួរឈរ file_data ក្នុងតារាង lesson_files ឬ assignment_submissions
-    $schemaMeta = Cache::remember('lms_file_tables_schema_v1', 86400, function () {
+    // ២. Fallback សម្រាប់ Railway៖ ទាញយកពី file_data តាម Primary Key មុនគេ (0.1ms)
+    $schemaMeta = Cache::remember('lms_file_tables_schema_v2', 86400, function () {
+        $hasLesson = Schema::hasTable('lesson_files');
+        $hasSub = Schema::hasTable('assignment_submissions');
+        $hasAsg = Schema::hasTable('assignments');
         return [
-            'lesson_files' => Schema::hasTable('lesson_files'),
-            'lesson_files_data' => Schema::hasTable('lesson_files') && Schema::hasColumn('lesson_files', 'file_data'),
-            'assignment_submissions' => Schema::hasTable('assignment_submissions'),
-            'assignment_submissions_data' => Schema::hasTable('assignment_submissions') && Schema::hasColumn('assignment_submissions', 'file_data'),
+            'lesson_files' => $hasLesson,
+            'lesson_files_data' => $hasLesson && Schema::hasColumn('lesson_files', 'file_data'),
+            'assignment_submissions' => $hasSub,
+            'assignment_submissions_data' => $hasSub && Schema::hasColumn('assignment_submissions', 'file_data'),
+            'assignments' => $hasAsg,
+            'assignments_data' => $hasAsg && Schema::hasColumn('assignments', 'file_data'),
+            'assignments_orig_name' => $hasAsg && Schema::hasColumn('assignments', 'original_filename'),
+            'submissions_orig_name' => $hasSub && Schema::hasColumn('assignment_submissions', 'original_filename'),
         ];
     });
 
@@ -167,33 +190,79 @@ Route::get('/download-file', function (Request $request) {
     $dbFileName = $fileNameOnly ?: 'downloaded-file';
     $dbMimeType = 'application/octet-stream';
 
-    if ($schemaMeta['lesson_files']) {
-        $q = DB::table('lesson_files');
-        $lessonFile = null;
+    $asgCols = $schemaMeta['assignments_orig_name']
+        ? ['file_data', 'original_filename']
+        : ['file_data'];
+    $subCols = $schemaMeta['submissions_orig_name']
+        ? ['file_data', 'original_filename']
+        : ['file_data'];
 
-        if ($fileId) {
-            $lessonFile = (clone $q)->where('id', $fileId)->first();
+    // ក. ទាញចំ ID ផ្ទាល់ (មិនបាច់ស្កេនតារាង)
+    if ($assignmentId && $schemaMeta['assignments_data']) {
+        $row = DB::table('assignments')->select($asgCols)->where('id', $assignmentId)->first();
+        if ($row && !empty($row->file_data)) {
+            $dbBase64 = trim((string) $row->file_data);
+            $dbFileName = $row->original_filename ?? $dbFileName;
         }
-        if (!$lessonFile && $cleanPath) {
-            $lessonFile = (clone $q)
-                ->where(function ($sub) use ($cleanPath, $fileNameOnly) {
-                    $sub->where('file_path', $cleanPath)
-                        ->orWhere('file_path', 'storage/' . $cleanPath)
-                        ->orWhere('file_path', '/storage/' . $cleanPath);
-                    if (strlen($fileNameOnly) >= 3) {
-                        $sub->orWhere('file_path', 'like', '%' . $fileNameOnly);
-                    }
-                })
-                ->first();
+    } elseif ($submissionId && $schemaMeta['assignment_submissions_data']) {
+        $row = DB::table('assignment_submissions')->select($subCols)->where('id', $submissionId)->first();
+        if ($row && !empty($row->file_data)) {
+            $dbBase64 = trim((string) $row->file_data);
+            $dbFileName = $row->original_filename ?? $dbFileName;
         }
-
+    } elseif ($fileId && $schemaMeta['lesson_files']) {
+        $lessonFile = DB::table('lesson_files')->where('id', $fileId)->first();
         if ($lessonFile) {
-            if (!empty($lessonFile->file_path) && str_starts_with(trim($lessonFile->file_path), 'data:')) {
-                $dbBase64 = trim((string) $lessonFile->file_path);
+            $rawContent = (!empty($lessonFile->file_path) && str_starts_with(trim($lessonFile->file_path), 'data:'))
+                ? $lessonFile->file_path
+                : ($lessonFile->file_data ?? $lessonFile->base64_data ?? $lessonFile->file_content ?? null);
+            if (!empty($rawContent)) {
+                $dbBase64 = trim((string) $rawContent);
                 $dbFileName = $lessonFile->file_name ?? $dbFileName;
                 $dbMimeType = $lessonFile->mime_type ?? $dbMimeType;
-            } else {
-                $rawContent = $lessonFile->file_data ?? $lessonFile->base64_data ?? $lessonFile->file_content ?? null;
+            }
+        }
+    }
+
+    // ខ. បើគ្មាន ID ឬរកតាម ID មិនឃើញ ទើបស្វែងរកតាម file_path
+    if (!$dbBase64 && $cleanPath) {
+        $matchByPath = function (string $table, array $cols = ['*']) use ($cleanPath, $fileNameOnly) {
+            $exact = DB::table($table)->select($cols)
+                ->whereIn('file_path', [$cleanPath, 'storage/' . $cleanPath, '/storage/' . $cleanPath])
+                ->first();
+            if ($exact) {
+                return $exact;
+            }
+            if (strlen($fileNameOnly) >= 3) {
+                return DB::table($table)->select($cols)
+                    ->where('file_path', 'like', '%' . $fileNameOnly)
+                    ->first();
+            }
+            return null;
+        };
+
+        if ($schemaMeta['assignments_data']) {
+            $asgFile = $matchByPath('assignments', $asgCols);
+            if ($asgFile && !empty($asgFile->file_data)) {
+                $dbBase64 = trim((string) $asgFile->file_data);
+                $dbFileName = $asgFile->original_filename ?? $dbFileName;
+            }
+        }
+
+        if (!$dbBase64 && $schemaMeta['assignment_submissions_data']) {
+            $subFile = $matchByPath('assignment_submissions', $subCols);
+            if ($subFile && !empty($subFile->file_data)) {
+                $dbBase64 = trim((string) $subFile->file_data);
+                $dbFileName = $subFile->original_filename ?? $dbFileName;
+            }
+        }
+
+        if (!$dbBase64 && $schemaMeta['lesson_files']) {
+            $lessonFile = $matchByPath('lesson_files');
+            if ($lessonFile) {
+                $rawContent = (!empty($lessonFile->file_path) && str_starts_with(trim($lessonFile->file_path), 'data:'))
+                    ? $lessonFile->file_path
+                    : ($lessonFile->file_data ?? $lessonFile->base64_data ?? $lessonFile->file_content ?? null);
                 if (!empty($rawContent)) {
                     $dbBase64 = trim((string) $rawContent);
                     $dbFileName = $lessonFile->file_name ?? $dbFileName;
@@ -203,42 +272,25 @@ Route::get('/download-file', function (Request $request) {
         }
     }
 
-    if (!$dbBase64 && $schemaMeta['assignment_submissions']) {
-        $q = DB::table('assignment_submissions');
-        $subFile = null;
-
-        if ($fileId) {
-            $subFile = (clone $q)->where('id', $fileId)->first();
-        }
-        if (!$subFile && $cleanPath) {
-            $subFile = (clone $q)
-                ->where(function ($sub) use ($cleanPath, $fileNameOnly) {
-                    $sub->where('file_path', $cleanPath)
-                        ->orWhere('file_path', 'storage/' . $cleanPath)
-                        ->orWhere('file_path', '/storage/' . $cleanPath);
-                    if (strlen($fileNameOnly) >= 3) {
-                        $sub->orWhere('file_path', 'like', '%' . $fileNameOnly);
-                    }
-                })
-                ->first();
-        }
-
-        if ($subFile && !empty($subFile->file_data)) {
-            $dbBase64 = trim((string) $subFile->file_data);
-            $dbFileName = $subFile->original_filename ?? $dbFileName;
-        }
-    }
-
     if ($dbBase64) {
-        if (str_starts_with($dbBase64, 'data:') && preg_match('/^data:([^;]+);base64,(.+)$/s', $dbBase64, $matches)) {
-            $dbMimeType = $matches[1] ?: $dbMimeType;
-            $dbBase64 = $matches[2];
+        if (str_starts_with($dbBase64, 'data:')) {
+            $markerPos = strpos($dbBase64, ';base64,');
+            if ($markerPos !== false) {
+                $extractedMime = substr($dbBase64, 5, $markerPos - 5);
+                if ($extractedMime !== '') {
+                    $dbMimeType = $extractedMime;
+                }
+                $dbBase64 = substr($dbBase64, $markerPos + 8);
+            }
         }
-        $decodedBytes = base64_decode(preg_replace('/\s+/', '', $dbBase64));
+
+        $decodedBytes = base64_decode($dbBase64);
         if ($decodedBytes !== false) {
+            $disposition = $request->boolean('inline') ? 'inline' : 'attachment';
             return response($decodedBytes, 200, [
                 'Content-Type' => $dbMimeType,
-                'Content-Disposition' => 'attachment; filename="' . addslashes($dbFileName) . '"',
+                'Content-Disposition' => $disposition . '; filename="' . addslashes($dbFileName) . '"',
+                'Cache-Control' => 'private, max-age=86400',
                 'Access-Control-Allow-Origin' => $origin,
                 'Access-Control-Expose-Headers' => 'Content-Disposition',
             ]);

@@ -63,6 +63,8 @@ const STUDENT_ASG_MEM_CACHE = {
   meta: null,
   lastSyncedAt: 0,
   lastCoursesSyncedAt: 0,
+  previewCache: {},
+  previewInflight: {},
 };
 
 // ✅ អនុគមន៍រត់ការងារធ្ងន់ៗនៅពេល Browser ទំនេរ ដើម្បីកុំឱ្យទាក់អេក្រង់
@@ -389,6 +391,13 @@ const StudentAssignments = () => {
     STUDENT_ASG_MEM_CACHE.meta = null;
     STUDENT_ASG_MEM_CACHE.lastSyncedAt = 0;
     STUDENT_ASG_MEM_CACHE.lastCoursesSyncedAt = 0;
+    Object.values(STUDENT_ASG_MEM_CACHE.previewCache || {}).forEach((item) => {
+      if (item?.blobUrl && item.blobUrl.startsWith('blob:')) {
+        try { URL.revokeObjectURL(item.blobUrl); } catch {}
+      }
+    });
+    STUDENT_ASG_MEM_CACHE.previewCache = {};
+    STUDENT_ASG_MEM_CACHE.previewInflight = {};
   }
   STUDENT_ASG_MEM_CACHE.uid = currentStudentId;
 
@@ -462,10 +471,6 @@ const StudentAssignments = () => {
 
   const closePreviewModal = useCallback(() => {
     previewReqIdRef.current += 1;
-    if (previewBlobUrlRef.current && previewBlobUrlRef.current.startsWith('blob:')) {
-      URL.revokeObjectURL(previewBlobUrlRef.current);
-      previewBlobUrlRef.current = '';
-    }
     setPreviewModal({
       open: false,
       loading: false,
@@ -490,14 +495,6 @@ const StudentAssignments = () => {
       window.removeEventListener('keydown', handleKeyDown);
     };
   }, [previewModal.open, closePreviewModal]);
-
-  useEffect(() => {
-    return () => {
-      if (previewBlobUrlRef.current && previewBlobUrlRef.current.startsWith('blob:')) {
-        URL.revokeObjectURL(previewBlobUrlRef.current);
-      }
-    };
-  }, []);
 
   useEffect(() => {
     if (!submitModalOpen) return;
@@ -605,6 +602,110 @@ const StudentAssignments = () => {
   };
 
   // ✅ ទាញឯកសារជា Blob ដើម្បីបើកមើលផ្ទាល់ក្នុង Modal ដោយមិនបង្ខំដោនលោត
+ const loadFilePreviewBlob = useCallback(
+    async (rawPath, resolvedId, isAssignmentAttachment, fileName) => {
+      const trimmed = String(rawPath || '').trim();
+      const backendBase = (
+        import.meta.env.VITE_API_URL ||
+        api.defaults?.baseURL ||
+        'http://localhost:8000/api'
+      ).replace(/\/api\/?$/, '');
+
+      let cleanPath = trimmed;
+      if (
+        cleanPath.startsWith('http://') ||
+        cleanPath.startsWith('https://') ||
+        cleanPath.startsWith('//')
+      ) {
+        try {
+          const fullUrl = cleanPath.startsWith('//') ? `https:${cleanPath}` : cleanPath;
+          const urlObj = new URL(fullUrl);
+          if (urlObj.origin !== new URL(backendBase).origin) {
+            return { blobUrl: fullUrl, kind: getPreviewKind(fileName) };
+          }
+          cleanPath = urlObj.pathname;
+        } catch {}
+      }
+      cleanPath = cleanPath.replace(/^\/?storage\//, '').replace(/^\/+/, '');
+
+      const cacheKey = `${isAssignmentAttachment ? 'asg' : 'sub'}_${resolvedId || cleanPath}_${cleanPath}`;
+
+      if (STUDENT_ASG_MEM_CACHE.previewCache[cacheKey]) {
+        return STUDENT_ASG_MEM_CACHE.previewCache[cacheKey];
+      }
+
+      if (STUDENT_ASG_MEM_CACHE.previewInflight[cacheKey]) {
+        return STUDENT_ASG_MEM_CACHE.previewInflight[cacheKey];
+      }
+
+      const promise = (async () => {
+        let rawBlob = null;
+        try {
+          const params = { path: cleanPath };
+          if (resolvedId) {
+            if (isAssignmentAttachment) params.assignment_id = resolvedId;
+            else params.submission_id = resolvedId;
+          }
+          const res = await api.get('/download-file', {
+            params,
+            responseType: 'blob',
+          });
+          if (
+            res.data instanceof Blob &&
+            res.data.size > 0 &&
+            !String(res.data.type).includes('json') &&
+            !String(res.data.type).includes('html')
+          ) {
+            rawBlob = res.data;
+          }
+        } catch {}
+
+        if (!rawBlob) {
+          const storageRes = await fetch(`${backendBase}/storage/${cleanPath}`);
+          if (storageRes.ok) {
+            const b = await storageRes.blob();
+            if (b && b.size > 0 && !String(b.type).includes('html')) {
+              rawBlob = b;
+            }
+          }
+        }
+
+        if (!rawBlob) {
+          throw new Error('File not found');
+        }
+
+        const resolvedMime = inferMimeType(fileName, rawBlob.type);
+        const typedBlob = new Blob([rawBlob], { type: resolvedMime });
+        const objectUrl = URL.createObjectURL(typedBlob);
+        const result = {
+          blobUrl: objectUrl,
+          kind: getPreviewKind(fileName, resolvedMime),
+        };
+
+        // ✅ រក្សាទុកអតិបរមា 6 ឯកសារក្នុង RAM (ស្រាលសម្រាប់ទាំងទូរស័ព្ទ និងកុំព្យូទ័រ)
+        const cachedKeys = Object.keys(STUDENT_ASG_MEM_CACHE.previewCache);
+        if (cachedKeys.length >= 6) {
+          const oldestKey = cachedKeys[0];
+          const oldest = STUDENT_ASG_MEM_CACHE.previewCache[oldestKey];
+          if (oldest?.blobUrl && oldest.blobUrl.startsWith('blob:')) {
+            try { URL.revokeObjectURL(oldest.blobUrl); } catch {}
+          }
+          delete STUDENT_ASG_MEM_CACHE.previewCache[oldestKey];
+        }
+
+        STUDENT_ASG_MEM_CACHE.previewCache[cacheKey] = result;
+        return result;
+      })().finally(() => {
+        delete STUDENT_ASG_MEM_CACHE.previewInflight[cacheKey];
+      });
+
+      STUDENT_ASG_MEM_CACHE.previewInflight[cacheKey] = promise;
+      return promise;
+    },
+    []
+  );
+
+  // ✅ ទាញឯកសារជា Blob ដោយប្រើ RAM Cache 0ms
   const handleOpenFilePreview = useCallback(
     async (pathOrSub, itemId = null, isAssignmentAttachment = false, displayFileName = '') => {
       const rawPath =
@@ -627,23 +728,35 @@ const StudentAssignments = () => {
 
       const downloadUrl = getStorageUrl(pathOrSub, resolvedId, isAssignmentAttachment);
       const reqId = ++previewReqIdRef.current;
-
-      if (previewBlobUrlRef.current && previewBlobUrlRef.current.startsWith('blob:')) {
-        URL.revokeObjectURL(previewBlobUrlRef.current);
-        previewBlobUrlRef.current = '';
-      }
-
       const initialKind = getPreviewKind(fileName);
 
-      if (trimmed.startsWith('data:') || trimmed.startsWith('blob:')) {
+      // បើជា data:/blob: ឬប្រភេទឯកសារមិនអាច Preview (Word/Excel/ZIP) បង្ហាញភ្លាម 0ms
+      if (trimmed.startsWith('data:') || trimmed.startsWith('blob:') || initialKind === 'other') {
         setPreviewModal({
           open: true,
           loading: false,
           error: '',
           fileName,
-          blobUrl: trimmed,
-          downloadUrl: trimmed,
+          blobUrl: trimmed.startsWith('data:') || trimmed.startsWith('blob:') ? trimmed : '',
+          downloadUrl: trimmed.startsWith('data:') || trimmed.startsWith('blob:') ? trimmed : downloadUrl,
           kind: initialKind,
+        });
+        return;
+      }
+
+      // បើមានក្នុង RAM Cache ស្រាប់ បើកភ្លាមក្នុង 0ms (មិនវិល)
+      const cleanPath = trimmed.replace(/^https?:\/\/[^/]+/, '').replace(/^\/?storage\//, '').replace(/^\/+/, '');
+      const cacheKey = `${isAssignmentAttachment ? 'asg' : 'sub'}_${resolvedId || cleanPath}_${cleanPath}`;
+      const cached = STUDENT_ASG_MEM_CACHE.previewCache[cacheKey];
+      if (cached) {
+        setPreviewModal({
+          open: true,
+          loading: false,
+          error: '',
+          fileName,
+          blobUrl: cached.blobUrl,
+          downloadUrl,
+          kind: cached.kind,
         });
         return;
       }
@@ -658,95 +771,23 @@ const StudentAssignments = () => {
         kind: initialKind,
       });
 
-      const backendBase = (
-        import.meta.env.VITE_API_URL ||
-        api.defaults?.baseURL ||
-        'http://localhost:8000/api'
-      ).replace(/\/api\/?$/, '');
-
       try {
-        // ✅ បើជា URL ខាងក្រៅ (ដូចជា Cloudflare R2) ឱ្យបើកផ្ទាល់ក្នុង Modal
-        if (trimmed.startsWith('http://') || trimmed.startsWith('https://') || trimmed.startsWith('//')) {
-          const fullUrl = trimmed.startsWith('//') ? `https:${trimmed}` : trimmed;
-          const urlObj = new URL(fullUrl);
-          const backendOrigin = new URL(backendBase).origin;
-          if (urlObj.origin !== backendOrigin) {
-            setPreviewModal({
-              open: true,
-              loading: false,
-              error: '',
-              fileName,
-              blobUrl: fullUrl,
-              downloadUrl: fullUrl,
-              kind: initialKind,
-            });
-            return;
-          }
-        }
+        const result = await loadFilePreviewBlob(
+          trimmed,
+          resolvedId,
+          isAssignmentAttachment,
+          fileName
+        );
+        if (reqId !== previewReqIdRef.current) return;
 
-        let cleanPath = trimmed;
-        if (cleanPath.startsWith('http://') || cleanPath.startsWith('https://') || cleanPath.startsWith('//')) {
-          try {
-            const u = new URL(cleanPath.startsWith('//') ? `https:${cleanPath}` : cleanPath);
-            cleanPath = u.pathname;
-          } catch {}
-        }
-        cleanPath = cleanPath.replace(/^\/?storage\//, '').replace(/^\/+/, '');
-
-        let rawBlob = null;
-        try {
-          const params = { path: cleanPath };
-          if (resolvedId) {
-            if (isAssignmentAttachment) params.assignment_id = resolvedId;
-            else params.submission_id = resolvedId;
-          }
-          const res = await api.get('/download-file', {
-            params,
-            responseType: 'blob',
-          });
-          if (
-            res.data instanceof Blob &&
-            res.data.size > 0 &&
-            !String(res.data.type).includes('json') &&
-            !String(res.data.type).includes('html')
-          ) {
-            rawBlob = res.data;
-          }
-        } catch {}
-
-        // ✅ Fallback ទាញពី /storage/ ផ្ទាល់ បើ /api/download-file មិនឆ្លើយតប
-        if (!rawBlob) {
-          const storageRes = await fetch(`${backendBase}/storage/${cleanPath}`);
-          if (storageRes.ok) {
-            const b = await storageRes.blob();
-            if (b && b.size > 0 && !String(b.type).includes('html')) {
-              rawBlob = b;
-            }
-          }
-        }
-
-        if (!rawBlob) {
-          throw new Error('File not found');
-        }
-
-        const resolvedMime = inferMimeType(fileName, rawBlob.type);
-        const typedBlob = new Blob([rawBlob], { type: resolvedMime });
-        const objectUrl = URL.createObjectURL(typedBlob);
-
-        if (reqId !== previewReqIdRef.current) {
-          URL.revokeObjectURL(objectUrl);
-          return;
-        }
-
-        previewBlobUrlRef.current = objectUrl;
         setPreviewModal({
           open: true,
           loading: false,
           error: '',
           fileName,
-          blobUrl: objectUrl,
+          blobUrl: result.blobUrl,
           downloadUrl,
-          kind: getPreviewKind(fileName, resolvedMime),
+          kind: result.kind,
         });
       } catch (err) {
         if (reqId !== previewReqIdRef.current) return;
@@ -761,7 +802,7 @@ const StudentAssignments = () => {
         }));
       }
     },
-    [getStorageUrl, t]
+    [getStorageUrl, loadFilePreviewBlob, t]
   );
 
   const handleDownloadFromPreview = useCallback(() => {
@@ -918,16 +959,15 @@ const StudentAssignments = () => {
   );
 
   useEffect(() => {
-    fetchStudentCourses();
-  }, [fetchStudentCourses]);
+    if (!submitModalOpen && !previewModal.open) {
+      fetchAssignments(false);
+    }
 
-  useEffect(() => {
-    fetchAssignments(false);
-
-   const handleVisibilityOrFocus = () => {
+    const handleVisibilityOrFocus = () => {
       if (
         document.visibilityState === 'visible' &&
         !submitModalOpen &&
+        !previewModal.open &&
         Date.now() - STUDENT_ASG_MEM_CACHE.lastSyncedAt > 5000
       ) {
         fetchAssignments(true);
@@ -935,7 +975,11 @@ const StudentAssignments = () => {
     };
 
     const syncInterval = setInterval(() => {
-      if (document.visibilityState === 'visible' && !submitModalOpen) {
+      if (
+        document.visibilityState === 'visible' &&
+        !submitModalOpen &&
+        !previewModal.open
+      ) {
         fetchAssignments(true);
       }
     }, 60000);
@@ -951,7 +995,7 @@ const StudentAssignments = () => {
         abortControllerRef.current.abort();
       }
     };
-  }, [fetchAssignments, submitModalOpen]);
+  }, [fetchAssignments, submitModalOpen, previewModal.open]);
 
   const availableCourses = useMemo(() => {
     const map = new Map();
