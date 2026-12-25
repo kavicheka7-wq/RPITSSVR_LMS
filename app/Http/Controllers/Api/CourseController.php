@@ -68,8 +68,13 @@ class CourseController extends Controller
 
         foreach ($collection as $course) {
             $tid = $course->teacher_id;
-            $tProfile = $mapById->get($tid) ?? $mapByUserId->get($tid);
-            $uProfile = $usersMap->get($tProfile?->user_id ?? $tid);
+           $tProfile = $mapByUserId->get($tid);
+            $uProfile = $usersMap->get($tid);
+
+            if (!$tProfile && !$uProfile) {
+                $tProfile = $mapById->get($tid);
+                $uProfile = $tProfile?->user_id ? $usersMap->get($tProfile->user_id) : null;
+            }
 
             if (!$tProfile && !$uProfile) {
                 continue;
@@ -103,9 +108,8 @@ class CourseController extends Controller
             return null;
         }
 
-        $teacherRow = Teacher::find($rawTeacherId)
-            ?? Teacher::where('user_id', $rawTeacherId)->first();
-
+       $teacherRow = Teacher::where('user_id', $rawTeacherId)->first()
+            ?? Teacher::find($rawTeacherId);
         if ($teacherRow) {
             if (!empty($teacherRow->user_id) && User::where('id', $teacherRow->user_id)->exists()) {
                 return (int) $teacherRow->user_id;
@@ -172,16 +176,12 @@ class CourseController extends Controller
             }
 
             if ($request->filled('teacher_id')) {
-                $tid = $request->teacher_id;
-                $matchedTeacher = Teacher::where('id', $tid)->orWhere('user_id', $tid)->first(['id', 'user_id']);
-                $possibleIds = array_values(array_unique(array_filter([
-                    $tid,
-                    $matchedTeacher?->id,
-                    $matchedTeacher?->user_id,
-                ])));
-                $query->whereIn('teacher_id', $possibleIds);
-            }
-
+            $tid = $request->teacher_id;
+            $matchedTeacher = Teacher::where('user_id', $tid)->first(['id', 'user_id'])
+                ?? Teacher::find($tid, ['id', 'user_id']);
+            $resolvedTid = $matchedTeacher?->user_id ?: $tid;
+            $query->where('teacher_id', $resolvedTid);
+        }
             if ($request->filled('search')) {
                 $search = trim($request->search);
                 $matchedTeacherIds = Teacher::where('first_name', 'like', "%{$search}%")
@@ -190,12 +190,12 @@ class CourseController extends Controller
                     ->orWhere(DB::raw("CONCAT(last_name, ' ', first_name)"), 'like', "%{$search}%")
                     ->get(['id', 'user_id']);
 
-                $tIds = $matchedTeacherIds->pluck('id')
-                    ->merge($matchedTeacherIds->pluck('user_id'))
-                    ->filter()
-                    ->unique()
-                    ->values()
-                    ->all();
+              $tIds = $matchedTeacherIds
+                ->map(fn ($t) => $t->user_id ?: $t->id)
+                ->filter()
+                ->unique()
+                ->values()
+                ->all();
 
                 $query->where(function ($q) use ($search, $tIds) {
                     $q->where('course_name', 'like', "%{$search}%")
@@ -489,9 +489,8 @@ class CourseController extends Controller
     public function getCoursesByTeacher($teacherId)
     {
         try {
-            $teacher = Teacher::where('id', $teacherId)
-                ->orWhere('user_id', $teacherId)
-                ->first();
+            $teacher = Teacher::where('user_id', $teacherId)->first()
+                ?? Teacher::find($teacherId);
 
             $userTeacher = !$teacher ? User::find($teacherId) : null;
 
@@ -501,16 +500,11 @@ class CourseController extends Controller
                 ], 404);
             }
 
-            $possibleIds = array_values(array_unique(array_filter([
-                $teacherId,
-                $teacher?->id,
-                $teacher?->user_id,
-                $userTeacher?->id,
-            ])));
+            $resolvedTid = $teacher?->user_id ?? $userTeacher?->id ?? $teacher?->id ?? $teacherId;
 
             $courses = Course::with(['department:id,department_name'])
                 ->withCount('enrollments')
-                ->whereIn('teacher_id', $possibleIds)
+                ->where('teacher_id', $resolvedTid)
                 ->orderBy('course_name')
                 ->get();
 
